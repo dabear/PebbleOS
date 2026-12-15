@@ -234,6 +234,19 @@ session has one message in progress at a time. The default receiver drains
 one queue per task, one message per callback, so a slow handler cannot starve
 the task watchdog and bursts cannot overflow the task queue.
 
+### Security considerations
+
+The UUID in the meta of a PPoGATT service is self-declared: any phone app may
+claim the UUID of any watch app. Every phone app also shares the phone's BLE
+identity, its bonding and encryption, so the link cannot tell phone apps
+apart. A watch app that needs to trust its phone peer must authenticate it at
+the application level, e.g. with a key exchanged when the user pairs them.
+
+Endpoints are default-deny: app sessions only reach those that opt in, and
+recovery firmwares open no app session at all. A future opt-in flag on watch
+apps, so that only apps that ask for app sessions get them, would also keep
+phone apps away from watch apps that never expect them.
+
 ## Sending
 
 | API | Use |
