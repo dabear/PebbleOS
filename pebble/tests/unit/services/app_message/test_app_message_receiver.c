@@ -128,10 +128,15 @@ static void prv_protocol_msg_callback(struct pbl_pp_session *session, const uint
 void app_message_inbox_handle_dropped_messages(uint32_t num_drops) {
 }
 
+static int s_fast_link_requests;
+
 void pbl_pp_session_set_responsiveness(struct pbl_pp_session *session,
                                        struct pbl_bt_responsiveness_req *req,
                                        enum pbl_bt_response_time_state state,
                                        uint16_t max_period_secs) {
+  if (state == PBL_BT_RESPONSE_TIME_MIN) {
+    ++s_fast_link_requests;
+  }
 }
 
 static bool s_kernel_receiver_available;
@@ -224,6 +229,7 @@ static void prv_reset_receivers(void) {
   s_app_message_pp_received_session = nullptr;
   memset(s_app_message_pp_buffer, 0, sizeof(s_app_message_pp_buffer));
   RESET_FAKE(app_install_mark_prioritized);
+  s_fast_link_requests = 0;
 }
 
 PBL_TEST_SETUP(app_message_receiver) {
@@ -585,4 +591,32 @@ PBL_TEST(app_message_receiver, no_app_session_system_and_hybrid_delivered) {
   prv_process_events();
   pbl_test_assert_eq(s_app_message_pp_received_length, sizeof(s_push));
   prv_destroy_inbox();
+}
+
+static void prv_receive_large(void) {
+  struct pbl_pp_receiver *r = s_rcv_imp->prepare(s_session, &s_app_message_endpoint, 600);
+  pbl_test_assert(r != nullptr);
+  s_rcv_imp->write(r, (const uint8_t *)&s_push, sizeof(s_push));
+  s_rcv_imp->finish(r);
+  prv_process_events();
+}
+
+PBL_TEST(app_message_receiver, refused_message_keeps_link_slow) {
+  prv_open(FAKE_SESSION_APP, &s_app_b_uuid);
+  s_session = SESSION(FAKE_SESSION_APP);
+
+  prv_receive_large();
+
+  pbl_test_assert_eq(s_fast_link_requests, 0);
+  pbl_test_assert(s_kernel_receiver_finish_called);
+}
+
+PBL_TEST(app_message_receiver, large_message_speeds_up_link) {
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  s_session = SESSION(FAKE_SESSION_APP);
+
+  prv_receive_large();
+
+  // Once when it starts, once per chunk.
+  pbl_test_assert_eq(s_fast_link_requests, 2);
 }
