@@ -13,6 +13,10 @@
 FAKE_VOID_FUNC(sys_pbl_analytics_timer_start, enum pbl_analytics_key);
 FAKE_VOID_FUNC(sys_pbl_analytics_timer_stop, enum pbl_analytics_key);
 
+bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
+  return false;
+}
+
 PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
 
 static void prv_notify(enum pbl_pp_session_event event) {

@@ -54,11 +54,25 @@ static void prv_notify(struct pbl_pp_session *session, enum pbl_pp_session_event
   }
 }
 
+static bool prv_is_app(const struct pbl_pp_session *session) {
+  return session->destination == PBL_PP_DESTINATION_APP;
+}
+
 static void prv_log_event(const struct pbl_pp_session *session, bool is_open) {
   static const char destinations[] = {
     [PBL_PP_DESTINATION_SYSTEM] = 'S',
     [PBL_PP_DESTINATION_HYBRID] = 'H',
+    [PBL_PP_DESTINATION_APP] = 'A',
   };
+
+  if (prv_is_app(session)) {
+    char uuid_string[UUID_STRING_BUFFER_LENGTH];
+
+    uuid_to_string(&session->app_uuid, uuid_string);
+    PBL_LOG_INFO("Session event: is_open=%d, destination=A, app_uuid=%s, transport=%s", is_open,
+                 uuid_string, session->transport->name);
+    return;
+  }
 
   PBL_LOG_INFO("Session event: is_open=%d, destination=%c, transport=%s", is_open,
                destinations[session->destination], session->transport->name);
@@ -70,7 +84,7 @@ static int prv_close_system_session(void) {
   pbl_pp__lock();
   for (struct pbl_pp_session *s = s_sessions; s != nullptr;
        s = (struct pbl_pp_session *)s->node.next) {
-    if (!s->transport->shared) {
+    if (!prv_is_app(s) && !s->transport->shared) {
       existing = s;
       break;
     }
@@ -92,15 +106,10 @@ static int prv_close_system_session(void) {
   return 0;
 }
 
-struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transport,
-                                           enum pbl_pp_destination destination) {
-  struct pbl_pp_session *session;
+static struct pbl_pp_session *prv_open(const struct pbl_pp_transport *transport,
+                                       enum pbl_pp_destination destination, const Uuid *app_uuid) {
+  struct pbl_pp_session *session = pbl_malloc(sizeof(*session));
 
-  if (!transport->shared && prv_close_system_session() != 0) {
-    return nullptr;
-  }
-
-  session = pbl_malloc(sizeof(*session));
   if (session == nullptr) {
     PBL_LOG_ERR("Out of memory for a session");
     return nullptr;
@@ -108,6 +117,7 @@ struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transp
 
   *session = (struct pbl_pp_session){
     .transport = transport,
+    .app_uuid = (app_uuid != nullptr) ? *app_uuid : UUID_INVALID,
     .destination = destination,
   };
 
@@ -116,10 +126,34 @@ struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transp
   pbl_pp__unlock();
 
   prv_log_event(session, true);
-  pbl_pp__version_request(session);
+  // App sessions cannot reach the version endpoint: the response would be dropped.
+  if (!prv_is_app(session)) {
+    pbl_pp__version_request(session);
+  }
   prv_notify(session, PBL_PP_SESSION_OPENED);
 
   return session;
+}
+
+struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transport,
+                                           enum pbl_pp_destination destination) {
+  PBL_ASSERTN(destination != PBL_PP_DESTINATION_APP);
+
+  if (!transport->shared && prv_close_system_session() != 0) {
+    return nullptr;
+  }
+
+  return prv_open(transport, destination, nullptr);
+}
+
+struct pbl_pp_session *pbl_pp_session_open_app(const struct pbl_pp_transport *transport,
+                                               const Uuid *app_uuid) {
+  if (uuid_is_invalid(app_uuid) || uuid_is_system(app_uuid)) {
+    PBL_LOG_ERR("Not an app UUID");
+    return nullptr;
+  }
+
+  return prv_open(transport, PBL_PP_DESTINATION_APP, app_uuid);
 }
 
 void pbl_pp_session_close(struct pbl_pp_session *session) {
@@ -146,6 +180,9 @@ struct pbl_pp_session *pbl_pp_session_get_system(void) {
   pbl_pp__lock();
   for (struct pbl_pp_session *s = s_sessions; s != nullptr;
        s = (struct pbl_pp_session *)s->node.next) {
+    if (prv_is_app(s)) {
+      continue;
+    }
     if (best == nullptr || s->transport->priority > best->transport->priority) {
       best = s;
     }
@@ -174,6 +211,28 @@ struct pbl_pp_session *pbl_pp_session_get_app(void) {
   return hybrid;
 }
 
+struct pbl_pp_session *pbl_pp_session_get_app_for(const Uuid *app_uuid) {
+  struct pbl_pp_session *best = nullptr;
+
+  if (uuid_is_invalid(app_uuid)) {
+    return nullptr;
+  }
+
+  pbl_pp__lock();
+  for (struct pbl_pp_session *s = s_sessions; s != nullptr;
+       s = (struct pbl_pp_session *)s->node.next) {
+    if (!prv_is_app(s) || !uuid_equal(&s->app_uuid, app_uuid)) {
+      continue;
+    }
+    if (best == nullptr || s->transport->priority > best->transport->priority) {
+      best = s;
+    }
+  }
+  pbl_pp__unlock();
+
+  return best;
+}
+
 int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
                                    enum pbl_pp_destination *destination) {
   int ret = -ENOTCONN;
@@ -182,6 +241,29 @@ int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
   if (pbl_pp__session_is_open(session)) {
     *destination = session->destination;
     ret = 0;
+  }
+  pbl_pp__unlock();
+
+  return ret;
+}
+
+bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
+  enum pbl_pp_destination destination;
+
+  return (pbl_pp_session_get_destination(session, &destination) == 0) &&
+         (destination == PBL_PP_DESTINATION_APP);
+}
+
+int pbl_pp_session_get_app_uuid(const struct pbl_pp_session *session, Uuid *app_uuid) {
+  int ret = -ENOTCONN;
+
+  pbl_pp__lock();
+  if (pbl_pp__session_is_open(session)) {
+    ret = -EINVAL;
+    if (prv_is_app(session)) {
+      *app_uuid = session->app_uuid;
+      ret = 0;
+    }
   }
   pbl_pp__unlock();
 
