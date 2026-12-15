@@ -46,6 +46,18 @@ pbl_unit_test(test_version
     CONFIG_PP_LOG_LEVEL=0
 )
 
+pbl_unit_test(test_version_session
+  SOURCES
+    subsys/pp/session.c
+    subsys/pp/send_buffer.c
+    subsys/pp/send_queue.c
+    subsys/pp/version.c
+    tests/unit/support/fakes/fake_rtc.c
+  INCLUDES subsys/pp
+  DEFINES
+    CONFIG_PP_LOG_LEVEL=0
+)
+
 pbl_unit_test(test_kernel_receiver
   SOURCES
     subsys/pp/kernel_receiver.c
