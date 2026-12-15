@@ -86,4 +86,5 @@ static void prv_version_handler(struct pbl_pp_session *session, const uint8_t *d
   prv_handle_response(session, &data[1], length - 1U);
 }
 
-PBL_PP_ENDPOINT_DEFINE_MAIN(PBL_PP_ENDPOINT_REMOTE_VERSION, prv_version_handler);
+// App sessions answer the version request too, which tells their capabilities.
+PBL_PP_ENDPOINT_DEFINE_APP_MAIN(PBL_PP_ENDPOINT_REMOTE_VERSION, prv_version_handler);

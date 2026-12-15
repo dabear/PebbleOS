@@ -46,6 +46,14 @@ static void prv_start_message(struct pbl_pp_session *session) {
     return;
   }
 
+  // Destination is fixed at open, so no lock is needed.
+  if (session->destination == PBL_PP_DESTINATION_APP && !endpoint->app_access) {
+    PBL_LOG_WRN("App session may not use endpoint 0x%" PRIx16, id);
+    pbl_pp__meta_send_error(session, PBL_PP__META_DISALLOWED, id);
+    prv_skip(rx, length);
+    return;
+  }
+
   PBL_LOG_DBG("Receiving message: endpoint_id 0x%" PRIx16 ", payload_length %" PRIu16, id, length);
 
   const struct pbl_pp_receiver_api *api =
