@@ -7,6 +7,7 @@
 #include <pbl/kernel/malloc.h>
 #include <pbl/logging/logging.h>
 #include <pbl/pp/endpoint.h>
+#include <pbl/pp/send.h>
 #include <pbl/pp/session.h>
 #include <pbl/util/math.h>
 
@@ -52,12 +53,35 @@ typedef struct {
   struct pbl_pp_receiver *kernel_receiver;
 } AppMessageReceiver;
 
+//! Nacks a push on the session it came from. Sends from the kernel, not through the app's syscall:
+//! the session may be one the running app does not reply on.
+static void prv_system_nack_handler(struct pbl_pp_session *session, const uint8_t *data,
+                                    size_t length) {
+  if (length < sizeof(AppMessageHeader)) {
+    PBL_LOG_ERR("Too short");
+    return;
+  }
+  const AppMessageHeader *header = (const AppMessageHeader *)data;
+  if (header->command != CMD_PUSH) {
+    return;
+  }
+
+  const AppMessageAck nack = {
+    .header = {
+      .command = CMD_NACK,
+      .transaction_id = header->transaction_id,
+    },
+  };
+  pbl_pp_send(session, APP_MESSAGE_ENDPOINT_ID, (const uint8_t *)&nack, sizeof(nack),
+              PBL_PP_DEFAULT_TIMEOUT_MS);
+}
+
 static bool prv_fwd_prepare(AppMessageReceiver *rcv, struct pbl_pp_session *session,
                             size_t header_bytes_remaining) {
   // Try to set up a forward to the default system receiver that will send a nack back, based
   // on the header of the message:
   static const struct pbl_pp_endpoint kernel_nack_endpoint = {
-    .handler = app_message_app_protocol_system_nack_callback,
+    .handler = prv_system_nack_handler,
     .id = APP_MESSAGE_ENDPOINT_ID,
     .task = PBL_PP_HANDLER_BG,
   };

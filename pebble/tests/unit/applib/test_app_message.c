@@ -724,19 +724,3 @@ PBL_TEST(app_message, oom) {
   pbl_test_assert(app_message_is_closed_inbound());
   pbl_test_assert(app_message_is_closed_outbound());
 }
-
-PBL_TEST(app_message, kernel_nack_handler) {
-  prv_set_remote_receive_handler(prv_receive_ack_nack_callback);
-
-  const AppMessagePush push = {
-    .header = {
-      .command = CMD_PUSH,
-      .transaction_id = TEST_TRANSACTION_ID_2,
-    },
-  };
-  app_message_app_protocol_system_nack_callback(s_fake_app_comm_session, (const uint8_t *)&push,
-                                                sizeof(push));
-
-  prv_process_sent_data();
-  pbl_test_assert(s_nack_received_for_id_2);
-}

@@ -139,8 +139,28 @@ void pbl_pp_session_set_responsiveness(struct pbl_pp_session *session,
   }
 }
 
+//! What the system sent, as the phone sees it.
+static struct {
+  struct pbl_pp_session *session;
+  uint16_t endpoint_id;
+  AppMessageAck message;
+  int count;
+} s_sent;
+
+int pbl_pp_send(struct pbl_pp_session *session, uint16_t endpoint_id, const uint8_t *data,
+                size_t length, uint32_t timeout_ms) {
+  pbl_test_assert_eq(length, sizeof(s_sent.message));
+  s_sent.session = session;
+  s_sent.endpoint_id = endpoint_id;
+  memcpy(&s_sent.message, data, length);
+  s_sent.count++;
+  return 0;
+}
+
 static bool s_kernel_receiver_available;
 static struct pbl_pp_receiver *s_kernel_receiver;
+static const struct pbl_pp_endpoint *s_kernel_receiver_endpoint;
+static struct pbl_pp_session *s_kernel_receiver_session;
 static bool s_kernel_receiver_is_receiving;
 static uint8_t s_kernel_receiver_buffer[MAX_HEADER_SIZE];
 static off_t s_kernel_receiver_buffer_idx;
@@ -154,7 +174,9 @@ static struct pbl_pp_receiver *prv_default_kernel_receiver_prepare(
     return nullptr;
   }
   s_kernel_receiver_is_receiving = true;
-  pbl_test_assert_ptr_eq(endpoint->handler, app_message_app_protocol_system_nack_callback);
+  pbl_test_assert_eq(endpoint->id, APP_MESSAGE_ENDPOINT_ID);
+  s_kernel_receiver_endpoint = endpoint;
+  s_kernel_receiver_session = session;
   pbl_test_assert(total_payload_size <= MAX_HEADER_SIZE);
   return s_kernel_receiver;
 }
@@ -171,6 +193,9 @@ static void prv_default_kernel_receiver_finish(struct pbl_pp_receiver *receiver)
   pbl_test_assert_ptr_eq(receiver, s_kernel_receiver);
   s_kernel_receiver_is_receiving = false;
   s_kernel_receiver_finish_called = true;
+  // The kernel receiver runs the handler of the endpoint on what it received.
+  s_kernel_receiver_endpoint->handler(s_kernel_receiver_session, s_kernel_receiver_buffer,
+                                      s_kernel_receiver_buffer_idx);
 }
 
 static void prv_default_kernel_receiver_cleanup(struct pbl_pp_receiver *receiver) {
@@ -186,9 +211,6 @@ const struct pbl_pp_receiver_api pbl_pp_kernel_receiver = {
   .cleanup = prv_default_kernel_receiver_cleanup,
 };
 
-void app_message_app_protocol_system_nack_callback(struct pbl_pp_session *session,
-                                                   const uint8_t *data, size_t length) {
-}
 void test_dropped_handler(uint32_t num_dropped_messages) {
 }
 void test_message_handler(const uint8_t *data, size_t length, AppInboxConsumerInfo *consumer_info) {
@@ -230,6 +252,7 @@ static void prv_reset_receivers(void) {
   memset(s_app_message_pp_buffer, 0, sizeof(s_app_message_pp_buffer));
   RESET_FAKE(app_install_mark_prioritized);
   s_fast_link_requests = 0;
+  s_sent = (typeof(s_sent)){};
 }
 
 PBL_TEST_SETUP(app_message_receiver) {
@@ -268,6 +291,15 @@ static const struct pbl_pp_endpoint s_app_message_endpoint = (const struct pbl_p
   .id = APP_MESSAGE_ENDPOINT_ID,
 };
 
+//! Asserts the push was nacked on the session it came from.
+static void prv_assert_nack_sent(struct pbl_pp_session *session) {
+  pbl_test_assert_eq(s_sent.count, 1);
+  pbl_test_assert_ptr_eq(s_sent.session, session);
+  pbl_test_assert_eq(s_sent.endpoint_id, APP_MESSAGE_ENDPOINT_ID);
+  pbl_test_assert_eq(s_sent.message.header.command, CMD_NACK);
+  pbl_test_assert_eq(s_sent.message.header.transaction_id, s_push.header.transaction_id);
+}
+
 PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened) {
   struct pbl_pp_receiver *r =
       s_rcv_imp->prepare(s_session, &s_app_message_endpoint, sizeof(AppMessagePush));
@@ -285,6 +317,7 @@ PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened) {
   prv_process_events();
   pbl_test_assert(!s_kernel_receiver_is_receiving);
   pbl_test_assert(s_kernel_receiver_finish_called);
+  prv_assert_nack_sent(s_session);
 }
 
 PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened_then_cleanup) {
@@ -295,6 +328,7 @@ PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened_then_cleanup) {
   s_rcv_imp->cleanup(r);
   pbl_test_assert(!s_kernel_receiver_is_receiving);
   pbl_test_assert(s_kernel_receiver_cleanup_called);
+  pbl_test_assert_eq(s_sent.count, 0);
 }
 
 PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened_kernel_oom) {
@@ -461,6 +495,7 @@ static void prv_assert_push_delivered(void) {
   pbl_test_assert_eq(s_app_message_pp_received_length, sizeof(s_push));
   pbl_test_assert_mem_eq(&s_push, s_app_message_pp_buffer, sizeof(s_push));
   pbl_test_assert_eq(app_install_mark_prioritized_fake.call_count, 1);
+  pbl_test_assert_eq(s_sent.count, 0);
   prv_assert_reply_session(s_session);
 
   prv_destroy_inbox();
@@ -479,6 +514,8 @@ static void prv_assert_push_nacked(void) {
   pbl_test_assert(!s_kernel_receiver_cleanup_called);
   pbl_test_assert_eq(s_app_message_pp_received_length, 0);
   pbl_test_assert_eq(app_install_mark_prioritized_fake.call_count, 0);
+  // Even on a session the running app may not send on.
+  prv_assert_nack_sent(s_session);
 
   prv_destroy_inbox();
 }
@@ -544,6 +581,7 @@ PBL_TEST(app_message_receiver, hybrid_ack_ignored_while_app_session_open) {
   // Left to the system receiver, which only nacks pushes.
   pbl_test_assert(s_kernel_receiver_finish_called);
   pbl_test_assert_eq(s_app_message_pp_received_length, 0);
+  pbl_test_assert_eq(s_sent.count, 0);
 
   prv_destroy_inbox();
 }
