@@ -50,12 +50,19 @@ AppInstallId app_manager_get_current_app_id(void) {
   return INSTALL_ID_INVALID;
 }
 
+static const PebbleProcessMd *s_current_app_md;
 const PebbleProcessMd *app_manager_get_current_app_md(void) {
-  return nullptr;
+  return s_current_app_md;
 }
 
+// -EINVAL: not an app session.
+static int s_get_app_uuid_rc;
+static Uuid s_bound_app_uuid;
 int pbl_pp_session_get_app_uuid(const struct pbl_pp_session *session, Uuid *app_uuid) {
-  return -EINVAL;
+  if (s_get_app_uuid_rc == 0) {
+    *app_uuid = s_bound_app_uuid;
+  }
+  return s_get_app_uuid_rc;
 }
 
 static uint8_t s_app_message_pp_buffer[BUFFER_SIZE];
@@ -160,6 +167,9 @@ PBL_TEST_SETUP(app_message_receiver) {
   fake_kernel_malloc_init();
   fake_kernel_malloc_enable_stats(true);
   RESET_FAKE(app_install_mark_prioritized);
+  s_current_app_md = nullptr;
+  s_get_app_uuid_rc = -EINVAL;
+  s_bound_app_uuid = UUID_INVALID;
 }
 
 PBL_TEST_TEARDOWN(app_message_receiver) {
@@ -342,4 +352,90 @@ PBL_TEST(app_message_receiver, receive_multi_chunk_push_while_open_close_toggle)
   pbl_test_assert(s_kernel_receiver_finish_called);
 
   prv_destroy_inbox();
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// App sessions: only reach the app they are bound to
+
+extern const struct pbl_pp_endpoint pbl_pp_endpoint_0x0030;
+
+static const PebbleProcessMd s_app_a_md = {
+  .uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2, 0x4e, 0x6f, 0x8f,
+                   0x3b, 0x2c, 0x01),
+};
+
+static const Uuid s_app_b_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2,
+                                          0xa2, 0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x02);
+
+static void prv_assert_push_delivered(void) {
+  struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
+
+  s_rcv_imp->finish(r);
+  prv_process_events();
+
+  // The header sent for nacking is dropped.
+  pbl_test_assert(s_kernel_receiver_cleanup_called);
+  pbl_test_assert(!s_kernel_receiver_finish_called);
+  pbl_test_assert_eq(s_app_message_pp_received_length, sizeof(s_push));
+  pbl_test_assert_mem_eq(&s_push, s_app_message_pp_buffer, sizeof(s_push));
+  pbl_test_assert_eq(app_install_mark_prioritized_fake.call_count, 1);
+
+  prv_destroy_inbox();
+}
+
+static void prv_assert_push_nacked(void) {
+  struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
+
+  // Only the header goes to the system receiver, which nacks it.
+  pbl_test_assert_eq(s_kernel_receiver_buffer_idx, MAX_HEADER_SIZE);
+  s_rcv_imp->finish(r);
+  prv_process_events();
+
+  pbl_test_assert(s_kernel_receiver_finish_called);
+  pbl_test_assert(!s_kernel_receiver_cleanup_called);
+  pbl_test_assert_eq(s_app_message_pp_received_length, 0);
+  pbl_test_assert_eq(app_install_mark_prioritized_fake.call_count, 0);
+
+  prv_destroy_inbox();
+}
+
+PBL_TEST(app_message_receiver, endpoint_allows_app_sessions) {
+  pbl_test_assert_eq(pbl_pp_endpoint_0x0030.id, APP_MESSAGE_ENDPOINT_ID);
+  pbl_test_assert(pbl_pp_endpoint_0x0030.app_access);
+}
+
+PBL_TEST(app_message_receiver, app_session_of_running_app_delivered) {
+  s_current_app_md = &s_app_a_md;
+  s_get_app_uuid_rc = 0;
+  s_bound_app_uuid = s_app_a_md.uuid;
+
+  prv_assert_push_delivered();
+}
+
+PBL_TEST(app_message_receiver, app_session_of_other_app_nacked) {
+  s_current_app_md = &s_app_a_md;
+  s_get_app_uuid_rc = 0;
+  s_bound_app_uuid = s_app_b_uuid;
+
+  prv_assert_push_nacked();
+}
+
+PBL_TEST(app_message_receiver, app_session_without_running_app_nacked) {
+  s_get_app_uuid_rc = 0;
+  s_bound_app_uuid = s_app_a_md.uuid;
+
+  prv_assert_push_nacked();
+}
+
+PBL_TEST(app_message_receiver, closed_session_nacked) {
+  s_current_app_md = &s_app_a_md;
+  s_get_app_uuid_rc = -ENOTCONN;
+
+  prv_assert_push_nacked();
+}
+
+PBL_TEST(app_message_receiver, other_sessions_reach_running_app) {
+  s_current_app_md = &s_app_a_md;
+
+  prv_assert_push_delivered();
 }
