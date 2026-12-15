@@ -133,6 +133,12 @@ previous one, and a new server of an app replaces that app's previous one, as
 iOS keeps the service of an app that crashed for a while; servers of
 different apps and the system server coexist.
 
+When the phone adds a service beyond those 8, it takes the place of the app
+service that stalled first (see Recovery below), which the watch then skips
+until it moves or the phone connects again. It never takes the place of the
+system service or of an app service that answers: with none stalled, the new
+service is not used.
+
 ### Packets
 
 Each GATT write or notification is one packet, a 1-byte header followed by
@@ -237,7 +243,8 @@ stateDiagram-v2
   in a row it stops resetting and waits for the phone to reset, so a broken
   phone app cannot make the watch reconnect forever. An app service never costs
   the link: after 5 resets in a row it stalls right away, until the phone app
-  resets, its service moves or goes away, or the phone disconnects.
+  resets, its service moves or goes away, its place goes to a new service, or the
+  phone disconnects.
 - When the BLE stack has no buffers left, the watch tries the write again
   20 ms later, doubling the delay each time up to 200 ms.
 
