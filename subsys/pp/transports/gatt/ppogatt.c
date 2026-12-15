@@ -890,6 +890,12 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
     PBL_LOG_ERR("Invalid app UUID");
     goto handle_error;
   }
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+  if (!uuid_is_system(&meta->app_uuid)) {
+    PBL_LOG_ERR("Not the system service, refused");
+    goto handle_error;
+  }
+#endif
 
   if (meta->pp_session_type >= PPoGATTSessionTypeCount) {
     PBL_LOG_ERR("Invalid session type %u", meta->pp_session_type);

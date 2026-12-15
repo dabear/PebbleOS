@@ -23,6 +23,14 @@ config PP_TRANSPORT_GATT
     help
       Pebble protocol over GATT (PPoGATT), the transport phones use.
 
+config PP_TRANSPORT_GATT_SYSTEM_ONLY
+    bool "PPoGATT with the system service only"
+    depends on PP_TRANSPORT_GATT
+    help
+      Only accept the PPoGATT service of the phone's system app, and
+      refuse those of third party phone apps, so that no app session is
+      opened.
+
 config PP_TRANSPORT_GATT_REVERSED
     bool "Reversed PPoGATT service"
     depends on PP_TRANSPORT_GATT

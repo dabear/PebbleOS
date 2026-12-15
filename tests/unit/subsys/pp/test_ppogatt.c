@@ -403,8 +403,27 @@ PBL_TEST(ppogatt, finds_pebble_app_and_3rd_party_app) {
                                   (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
   pbl_test_assert(ppogatt_has_client());
   pbl_test_assert_eq(ppogatt_get_destination(), PBL_PP_DESTINATION_SYSTEM);
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+  // Recovery firmwares refuse the service of the app.
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+#else
   pbl_test_assert_eq(ppogatt_client_count(), 2);
+#endif
 }
+
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+PBL_TEST(ppogatt, system_only_refuses_app_services_of_any_session_type) {
+  PPoGATTMeta meta = s_meta_app;
+
+  for (uint8_t type = 0; type < PPoGATTSessionTypeCount; ++type) {
+    meta.pp_session_type = type;
+    prv_notify_services_discovered(1);
+    prv_handle_read_or_notification(s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META],
+                                    (const uint8_t *)&meta, sizeof(meta), 0);
+    pbl_test_assert_eq(ppogatt_client_count(), 0);
+  }
+}
+#endif
 
 PBL_TEST(ppogatt, handles_unknown_read_response) {
   uint8_t data = 0;

@@ -82,6 +82,28 @@ pbl_unit_test(test_ppogatt
     CONFIG_NIMBLE_LOG_LEVEL=0
 )
 
+# The same tests, as built for recovery firmwares.
+pbl_unit_test(test_ppogatt_system_only
+  SOURCE test_ppogatt.c
+  SOURCES
+    kernel/timezone.c
+    subsys/logging/hexdump.c
+    subsys/pp/transports/gatt/ppogatt.c
+    tests/unit/support/fakes/fake_gatt_client_operations.c
+    tests/unit/support/fakes/fake_gatt_client_subscriptions.c
+    tests/unit/support/fakes/fake_session.c
+    tests/unit/support/stubs/stubs_nimble_port.c
+  INCLUDES
+    third_party/nimble/port/include
+    third_party/nimble/mynewt-nimble/nimble/include
+    third_party/nimble/mynewt-nimble/nimble/host/include
+    third_party/nimble/mynewt-nimble/nimble/transport/include
+    third_party/nimble/mynewt-nimble/porting/nimble/include
+  DEFINES
+    CONFIG_NIMBLE_LOG_LEVEL=0
+    CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY=1
+)
+
 pbl_unit_test(test_ppogatt_reversed
   SOURCES
     kernel/timezone.c
