@@ -13,6 +13,7 @@
 #include <pbl/pp/send.h>
 #include <pbl/util/circular_buffer.h>
 #include <pbl/util/list.h>
+#include <pbl/util/uuid.h>
 
 #include <pbl_test.h>
 
@@ -81,6 +82,21 @@ struct pbl_pp_session *pbl_pp_session_get_app(void) {
 
 bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
   return prv_is_open(session) && session->destination == PBL_PP_DESTINATION_APP;
+}
+
+static bool prv_find_app_filter(ListNode *found_node, void *data) {
+  const struct pbl_pp_session *session = (const struct pbl_pp_session *)found_node;
+  return session->destination == PBL_PP_DESTINATION_APP &&
+         uuid_equal(&session->app_uuid, (const Uuid *)data);
+}
+
+struct pbl_pp_session *pbl_pp_session_get_app_for(const Uuid *app_uuid) {
+  return (struct pbl_pp_session *)list_find((ListNode *)s_session_head, prv_find_app_filter,
+                                            (void *)app_uuid);
+}
+
+const struct pbl_pp_transport *pbl_pp_session_get_transport(const struct pbl_pp_session *session) {
+  return prv_is_open(session) ? session->transport : nullptr;
 }
 
 void pbl_pp_session_reset(struct pbl_pp_session *session) {

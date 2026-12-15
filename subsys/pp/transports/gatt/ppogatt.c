@@ -1848,6 +1848,10 @@ const struct pbl_pp_transport *ppogatt_get_transport(void) {
   return &s_transport;
 }
 
+const struct pbl_pp_transport *ppogatt_get_app_transport(void) {
+  return &s_app_transport;
+}
+
 bool ppogatt_has_client(void) {
   return (prv_find_accepted_forward_client(nullptr) != nullptr);
 }

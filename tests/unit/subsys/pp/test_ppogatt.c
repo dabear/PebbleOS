@@ -73,12 +73,13 @@ extern uint32_t ppogatt_client_count(void);
 extern void ppogatt_trigger_rx_ack_send_timeout(void);
 extern enum pbl_pp_destination ppogatt_get_destination(void);
 extern const struct pbl_pp_transport *ppogatt_get_transport(void);
+extern const struct pbl_pp_transport *ppogatt_get_app_transport(void);
 
 static void prv_send_next(struct pbl_pp_session *session) {
   ppogatt_get_transport()->send_next(session);
 }
 
-#define NUM_SERVICE_INSTANCES 2
+#define NUM_SERVICE_INSTANCES 4
 static pbl_bt_characteristic_t s_characteristics[NUM_SERVICE_INSTANCES]
                                                 [PBL_PP_GATT_CHARACTERISTIC_NUM] = {
                                                   [0] =
@@ -86,9 +87,19 @@ static pbl_bt_characteristic_t s_characteristics[NUM_SERVICE_INSTANCES]
                                                         [PBL_PP_GATT_CHARACTERISTIC_DATA] = 01,
                                                         [PBL_PP_GATT_CHARACTERISTIC_META] = 02,
                                                       },
-                                                  [1] = {
-                                                    [PBL_PP_GATT_CHARACTERISTIC_DATA] = 11,
-                                                    [PBL_PP_GATT_CHARACTERISTIC_META] = 12,
+                                                  [1] =
+                                                      {
+                                                        [PBL_PP_GATT_CHARACTERISTIC_DATA] = 11,
+                                                        [PBL_PP_GATT_CHARACTERISTIC_META] = 12,
+                                                      },
+                                                  [2] =
+                                                      {
+                                                        [PBL_PP_GATT_CHARACTERISTIC_DATA] = 21,
+                                                        [PBL_PP_GATT_CHARACTERISTIC_META] = 22,
+                                                      },
+                                                  [3] = {
+                                                    [PBL_PP_GATT_CHARACTERISTIC_DATA] = 31,
+                                                    [PBL_PP_GATT_CHARACTERISTIC_META] = 32,
                                                   },
 };
 
@@ -388,7 +399,7 @@ void prv_notify_services_discovered(int num_services_to_register) {
 }
 
 PBL_TEST(ppogatt, finds_pebble_app_and_3rd_party_app) {
-  prv_notify_services_discovered(NUM_SERVICE_INSTANCES);
+  prv_notify_services_discovered(2);
 
   // Assert GATT reads requests to Meta characteristics happened:
   fake_gatt_client_op_assert_read(s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META]);
@@ -1289,3 +1300,138 @@ PBL_TEST(ppogatt, mtu_zero_due_to_service_rediscovery_while_resetting) {
 PBL_TEST(ppogatt, unsubscribe_when_no_memory_for_comm_session) {
   // TODO
 }
+
+#ifndef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+// Services of third party phone apps
+///////////////////////////////////////////////////////////
+
+static const Uuid s_app_b_uuid = UuidMake(0xA4, 0x83, 0x2A, 0x0E, 0x74, 0x54, 0x45, 0x32, 0xB2,
+                                          0xA2, 0x4E, 0x6F, 0x8F, 0x7B, 0x68, 0x70);
+
+//! Takes a service of the phone from its discovery to an open session.
+static void prv_open_service(uint8_t instance, const PPoGATTMeta *meta) {
+  const pbl_bt_characteristic_t data = s_characteristics[instance][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta_chr =
+      s_characteristics[instance][PBL_PP_GATT_CHARACTERISTIC_META];
+  const int open_count = fake_comm_session_open_call_count();
+
+  pbl_pp_gatt_handle_service_discovered(instance);
+  fake_gatt_client_op_assert_read(meta_chr);
+  prv_handle_read_or_notification(meta_chr, (const uint8_t *)meta, sizeof(*meta), 0);
+  fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+  prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+  prv_assert_sent_reset_request(data);
+  prv_receive_reset_complete(data);
+  prv_assert_sent_reset_complete(data);
+  pbl_test_assert_eq(fake_comm_session_open_call_count(), open_count + 1);
+}
+
+static struct pbl_pp_session *prv_assert_app_session(const Uuid *app_uuid) {
+  struct pbl_pp_session *session = pbl_pp_session_get_app_for(app_uuid);
+
+  pbl_test_assert(session != nullptr);
+  pbl_test_assert(pbl_pp_session_is_app(session));
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_transport(session), ppogatt_get_app_transport());
+  return session;
+}
+
+PBL_TEST(ppogatt, app_service_opens_app_session_whatever_its_session_type) {
+  PPoGATTMeta meta = s_meta_app;
+
+  for (uint8_t type = 0; type < PPoGATTSessionTypeCount; ++type) {
+    meta.pp_session_type = type;
+    prv_open_service(0, &meta);
+
+    prv_assert_app_session(&s_meta_app.app_uuid);
+    pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), nullptr);
+    // Only the system client counts as one.
+    pbl_test_assert(!ppogatt_has_client());
+    pbl_test_assert_ptr_eq(ppogatt_get_session(), nullptr);
+
+    pbl_pp_gatt_invalidate_all_references();
+    pbl_test_assert_ptr_eq(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+  }
+}
+
+static void prv_assert_system_and_app_coexist(struct pbl_pp_session *system) {
+  pbl_test_assert_eq(ppogatt_client_count(), 2);
+  pbl_test_assert(ppogatt_has_client());
+  pbl_test_assert_eq(ppogatt_get_destination(), PBL_PP_DESTINATION_SYSTEM);
+  pbl_test_assert_ptr_eq(ppogatt_get_session(), system);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_transport(system), ppogatt_get_transport());
+  prv_assert_app_session(&s_meta_app.app_uuid);
+  pbl_test_assert_eq(fake_comm_session_close_call_count(), 0);
+}
+
+PBL_TEST(ppogatt, app_service_found_last_keeps_system_client) {
+  prv_open_service(0, &s_meta_system);
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  prv_open_service(1, &s_meta_app);
+
+  prv_assert_system_and_app_coexist(system);
+}
+
+PBL_TEST(ppogatt, app_service_found_first_keeps_system_client) {
+  prv_open_service(0, &s_meta_app);
+  prv_open_service(1, &s_meta_system);
+
+  prv_assert_system_and_app_coexist(pbl_pp_session_get_system());
+}
+
+PBL_TEST(ppogatt, services_of_two_apps_coexist_with_system_client) {
+  PPoGATTMeta meta_b = s_meta_app;
+  meta_b.app_uuid = s_app_b_uuid;
+
+  prv_open_service(0, &s_meta_system);
+  prv_open_service(1, &s_meta_app);
+  prv_open_service(2, &meta_b);
+
+  pbl_test_assert_eq(ppogatt_client_count(), 3);
+  pbl_test_assert(ppogatt_has_client());
+  pbl_test_assert(pbl_pp_session_get_system() != nullptr);
+  struct pbl_pp_session *a = prv_assert_app_session(&s_meta_app.app_uuid);
+  struct pbl_pp_session *b = prv_assert_app_session(&s_app_b_uuid);
+  pbl_test_assert(a != b);
+  pbl_test_assert_eq(fake_comm_session_close_call_count(), 0);
+}
+
+PBL_TEST(ppogatt, service_of_same_app_replaces_only_the_older_one) {
+  PPoGATTMeta meta_b = s_meta_app;
+  meta_b.app_uuid = s_app_b_uuid;
+
+  prv_open_service(0, &s_meta_system);
+  prv_open_service(1, &s_meta_app);
+  prv_open_service(2, &meta_b);
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  struct pbl_pp_session *b = pbl_pp_session_get_app_for(&s_app_b_uuid);
+
+  // The app runs again, while iOS still shows the service of its previous run.
+  pbl_pp_gatt_handle_service_discovered(3);
+  fake_gatt_client_op_assert_read(s_characteristics[3][PBL_PP_GATT_CHARACTERISTIC_META]);
+  prv_handle_read_or_notification(s_characteristics[3][PBL_PP_GATT_CHARACTERISTIC_META],
+                                  (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
+
+  pbl_test_assert_eq(fake_comm_session_close_call_count(), 1);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_app_for(&s_app_b_uuid), b);
+  pbl_test_assert_eq(ppogatt_client_count(), 3);
+
+  // The new service opens a new app session.
+  const pbl_bt_characteristic_t data = s_characteristics[3][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+  prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+  prv_assert_sent_reset_request(data);
+  prv_receive_reset_complete(data);
+  prv_assert_sent_reset_complete(data);
+  prv_assert_app_session(&s_meta_app.app_uuid);
+  pbl_test_assert_eq(fake_comm_session_close_call_count(), 1);
+
+  // Data from the service of the previous run is ignored, not acknowledged.
+  prv_receive_short_data_fragment(s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA], 0);
+  ppogatt_trigger_rx_ack_send_timeout();
+  fake_gatt_client_op_assert_no_write();
+  pbl_test_assert_eq(fake_comm_session_close_call_count(), 1);
+}
+#endif
