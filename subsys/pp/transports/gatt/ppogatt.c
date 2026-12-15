@@ -513,14 +513,16 @@ static PPoGATTClient *prv_find_reversed_client_for_conn(uint16_t conn_handle) {
                                     (void *)(uintptr_t)conn_handle);
 }
 
-static bool prv_forward_connection_filter_callback(ListNode *found_node, void *data) {
+//! A forward client on the connection whose service proved to be the system one.
+static bool prv_forward_system_conn_filter_callback(ListNode *found_node, void *data) {
   const PPoGATTClient *client = (const PPoGATTClient *)found_node;
-  return (client->role == PPoGATTRoleForward && (uint16_t)(uintptr_t)data == s_forward_conn_handle);
+  return (prv_is_accepted_forward_client(client) && client->destination != PBL_PP_DESTINATION_APP &&
+          (uint16_t)(uintptr_t)data == s_forward_conn_handle);
 }
 
-static PPoGATTClient *prv_find_forward_client_for_conn(uint16_t conn_handle) {
+static PPoGATTClient *prv_find_forward_system_client_for_conn(uint16_t conn_handle) {
   return (PPoGATTClient *)list_find((ListNode *)s_ppogatt_head,
-                                    prv_forward_connection_filter_callback,
+                                    prv_forward_system_conn_filter_callback,
                                     (void *)(uintptr_t)conn_handle);
 }
 
@@ -903,6 +905,14 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
                                                                        : PBL_PP_DESTINATION_SYSTEM;
   }
 
+  // Reversed PPoG has priority over the system service only; app services coexist with it.
+  if (destination != PBL_PP_DESTINATION_APP &&
+      s_reversed_active_conn_handle == s_forward_conn_handle) {
+    PBL_LOG_DBG("Reversed PPoG active, skipping forward");
+    prv_delete_client(client, false /* is_disconnected */, DeleteReason_DuplicateServer);
+    return;
+  }
+
   // Save data needed across the the lock release
   const uint8_t instance = client->fwd.instance;
 
@@ -1010,8 +1020,10 @@ void pbl_pp_gatt_invalidate_all_references(void) {
 static void prv_reversed_take_over(PPoGATTClient *client) {
   pbl_mutex_assert_held(&s_lock, true);
 
-  PPoGATTClient *forward = prv_find_forward_client_for_conn(client->rev.conn_handle);
-  if (forward) {
+  // Only the system service yields: app services keep their sessions. One whose meta is still
+  // being read yields once it is read.
+  PPoGATTClient *forward;
+  while ((forward = prv_find_forward_system_client_for_conn(client->rev.conn_handle)) != nullptr) {
     PBL_LOG_INFO("Reversed PPoG taking over from forward client");
     prv_delete_client(forward, false /* is_disconnected */, DeleteReason_DuplicateServer);
   }
@@ -1140,15 +1152,7 @@ void pbl_pp_gatt_handle_service_discovered(uint8_t instance) {
 
   prv_lock();
   {
-    // Reversed PPoG has priority: ignore the forward service if reversed is
-    // active on this connection.
-    if (s_reversed_active_conn_handle == s_forward_conn_handle) {
-      prv_unlock();
-      PBL_LOG_DBG("Reversed PPoG active, skipping forward");
-      return;
-    }
-
-    // Create new clients:
+    // Create new clients, even if reversed PPoG is active: apps may host services next to it.
     PPoGATTClient *client = prv_create_client();
     if (!client) {
       prv_unlock();

@@ -112,6 +112,17 @@ static void prv_phone_sends_reversed_reset_complete(void) {
   ppogatt_reversed_handle_data(CONN_HANDLE, reset_complete, sizeof(reset_complete));
 }
 
+static void prv_phone_answers_system_meta(void) {
+  const PPoGATTMeta meta = {
+    .ppogatt_min_version = 0,
+    .ppogatt_max_version = PPOGATT_VERSION,
+    .app_uuid = (const Uuid)UUID_SYSTEM,
+    .pp_session_type = PPoGATTSessionType_System,
+  };
+  pbl_pp_gatt_handle_read_or_notification(0, PBL_PP_GATT_CHARACTERISTIC_META,
+                                          (const uint8_t *)&meta, sizeof(meta), 0);
+}
+
 // Tests
 ///////////////////////////////////////////////////////////
 
@@ -152,6 +163,7 @@ PBL_TEST(ppogatt_reversed, subscription_does_not_block_forward) {
 PBL_TEST(ppogatt_reversed, reset_request_takes_over_forward) {
   ppogatt_reversed_handle_subscribed(CONN_HANDLE);
   pbl_pp_gatt_handle_service_discovered(0);
+  prv_phone_answers_system_meta();
   pbl_test_assert_eq(ppogatt_client_count(), 2);
 
   prv_phone_sends_reversed_reset_request();
@@ -159,6 +171,7 @@ PBL_TEST(ppogatt_reversed, reset_request_takes_over_forward) {
 
   // Forward PPoG yields to the reversed session from now on.
   pbl_pp_gatt_handle_service_discovered(0);
+  prv_phone_answers_system_meta();
   pbl_test_assert_eq(ppogatt_client_count(), 1);
 }
 
@@ -195,6 +208,7 @@ PBL_TEST(ppogatt_reversed, invalidate_all_keeps_open_reversed_session) {
 
   pbl_pp_gatt_invalidate_all_references();
   pbl_pp_gatt_handle_service_discovered(0);
+  prv_phone_answers_system_meta();
   pbl_test_assert_eq(ppogatt_client_count(), 1);
   pbl_test_assert_eq(fake_comm_session_close_call_count(), 0);
 }
