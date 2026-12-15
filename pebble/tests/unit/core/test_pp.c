@@ -4,6 +4,7 @@
 
 #include "pp_private.h"
 
+#include <pbl/kernel/section.h>
 #include <pbl/pp/session.h>
 #include <pbl/pp/transport.h>
 #include <pbl/util/uuid.h>
@@ -147,4 +148,18 @@ PBL_TEST(pp, remote_info_events) {
 
   pbl_pp_session_close(app);
   pbl_pp_session_close(system);
+}
+
+PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
+
+// What kind of session it was is not known anymore.
+PBL_TEST(pp, remote_info_of_closed_session_puts_no_event) {
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_uuid);
+  pbl_pp_session_close(app);
+
+  PBL_ITERABLE_SECTION_FOREACH(const struct pbl_pp_session_listener, pp_listeners, l) {
+    l->callback(app, PBL_PP_SESSION_REMOTE_INFO, l->user_data);
+  }
+
+  pbl_test_assert_eq(s_events, 0);
 }
