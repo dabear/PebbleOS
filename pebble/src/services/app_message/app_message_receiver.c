@@ -95,21 +95,10 @@ static bool prv_fwd_prepare(AppMessageReceiver *rcv, struct pbl_pp_session *sess
   return true;
 }
 
-//! The running app only hears from the session it replies on, see app_session_sanitize(). Apps
-//! without an app session also hear from any system or hybrid session, as before app sessions.
+//! The running app only hears from the session it replies on: its replies on any other are dropped,
+//! see app_session_sanitize().
 static bool prv_may_reach_running_app(struct pbl_pp_session *session) {
-  const PebbleProcessMd *md = app_manager_get_current_app_md();
-  enum pbl_pp_destination destination;
-
-  if (md == nullptr || pbl_pp_session_get_destination(session, &destination) != 0) {
-    return false;
-  }
-  if (session == app_session_get_current()) {
-    return true;
-  }
-
-  return (destination != PBL_PP_DESTINATION_APP) &&
-         (pbl_pp_session_get_app_for(&md->uuid) == nullptr);
+  return session == app_session_get_current();
 }
 
 static void prv_write(const uint8_t *data, size_t length) {

@@ -1,8 +1,6 @@
 /* SPDX-FileCopyrightText: 2024 Google LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <errno.h>
-
 #include <pbl/bluetooth/responsiveness.h>
 #include <pbl/pp/endpoint.h>
 
@@ -72,23 +70,6 @@ static struct {
 
 static bool prv_is_open(enum fake_session fake) {
   return s_fake_sessions[fake].open;
-}
-
-int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
-                                   enum pbl_pp_destination *destination) {
-  static const enum pbl_pp_destination destinations[] = {
-    [FAKE_SESSION_SYSTEM] = PBL_PP_DESTINATION_SYSTEM,
-    [FAKE_SESSION_HYBRID] = PBL_PP_DESTINATION_HYBRID,
-    [FAKE_SESSION_APP] = PBL_PP_DESTINATION_APP,
-  };
-
-  for (int i = 0; i < FAKE_SESSION_COUNT; ++i) {
-    if (session == SESSION(i) && prv_is_open(i)) {
-      *destination = destinations[i];
-      return 0;
-    }
-  }
-  return -ENOTCONN;
 }
 
 struct pbl_pp_session *pbl_pp_session_get_system(void) {
@@ -561,7 +542,7 @@ PBL_TEST(app_message_receiver, hybrid_push_nacked_while_app_session_open) {
   prv_assert_push_nacked();
 }
 
-PBL_TEST(app_message_receiver, hybrid_ack_ignored_while_app_session_open) {
+static void prv_assert_ack_ignored(void) {
   static const AppMessageAck ack = {
     .header = {
       .command = CMD_ACK,
@@ -569,7 +550,7 @@ PBL_TEST(app_message_receiver, hybrid_ack_ignored_while_app_session_open) {
     },
   };
 
-  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  prv_reset_receivers();
   pbl_test_assert(app_message_receiver_open(sizeof(AppMessagePush)));
 
   struct pbl_pp_receiver *r = s_rcv_imp->prepare(s_session, &s_app_message_endpoint, sizeof(ack));
@@ -584,6 +565,12 @@ PBL_TEST(app_message_receiver, hybrid_ack_ignored_while_app_session_open) {
   pbl_test_assert_eq(s_sent.count, 0);
 
   prv_destroy_inbox();
+}
+
+PBL_TEST(app_message_receiver, hybrid_ack_ignored_while_app_session_open) {
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+
+  prv_assert_ack_ignored();
 }
 
 PBL_TEST(app_message_receiver, js_app_push_over_its_app_session_nacked) {
@@ -604,31 +591,29 @@ PBL_TEST(app_message_receiver, js_app_push_over_system_session_delivered) {
   prv_assert_push_delivered();
 }
 
-PBL_TEST(app_message_receiver, no_app_session_system_and_hybrid_delivered) {
+PBL_TEST(app_message_receiver, only_the_reply_session_delivers_without_app_session) {
   prv_open(FAKE_SESSION_SYSTEM, nullptr);
 
+  // A non-JS app replies on the hybrid session.
   s_session = SESSION(FAKE_SESSION_HYBRID);
   prv_assert_push_delivered();
-
-  // As before app sessions, though the app can only reply on the hybrid session.
   s_session = SESSION(FAKE_SESSION_SYSTEM);
-  prv_reset_receivers();
-  struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
-  s_rcv_imp->finish(r);
-  prv_process_events();
-  pbl_test_assert_eq(s_app_message_pp_received_length, sizeof(s_push));
-  prv_destroy_inbox();
+  prv_assert_push_nacked();
 
+  // A JS app replies on the system session.
   s_current_app_md = &s_js_app_a_md;
-  s_session = SESSION(FAKE_SESSION_SYSTEM);
   prv_assert_push_delivered();
   s_session = SESSION(FAKE_SESSION_HYBRID);
-  prv_reset_receivers();
-  r = prv_create_inbox_prepare_and_write();
-  s_rcv_imp->finish(r);
-  prv_process_events();
-  pbl_test_assert_eq(s_app_message_pp_received_length, sizeof(s_push));
-  prv_destroy_inbox();
+  prv_assert_push_nacked();
+}
+
+PBL_TEST(app_message_receiver, system_session_alone_does_not_reach_a_non_js_app) {
+  s_fake_sessions[FAKE_SESSION_HYBRID].open = false;
+  prv_open(FAKE_SESSION_SYSTEM, nullptr);
+  s_session = SESSION(FAKE_SESSION_SYSTEM);
+
+  prv_assert_push_nacked();
+  prv_assert_ack_ignored();
 }
 
 static void prv_receive_large(void) {

@@ -568,15 +568,13 @@ def test_app_service_refused_system_unaffected(dut, watch, phones):
     assert not app.inbox.received(REMOTE_VERSION_ENDPOINT)
 
 
-def test_system_only_session_gets_no_app_message(dut, prompt, watch, phones, app_pbw):
-    """A system-type session is not the app's: the watch neither delivers an
-    AppMessage pushed on it to a JS-free app nor answers it."""
+def test_system_only_session_push_nacked(dut, prompt, watch, phones, app_pbw):
+    """A system-type session is not the one a JS-free app replies on: the
+    watch nacks an AppMessage pushed on it instead of delivering it."""
     phone = AppPhone(phones).connect()
     app_uuid = _install(dut, phone, app_pbw, prompt)
-    since = phone.phone.inbox.mark()
     phone.phone.send(APP_MESSAGE_ENDPOINT, _push(0x41, app_uuid, [(DATA_KEY, "[]")]))
-    time.sleep(QUIET_S)
-    assert not phone.phone.inbox.received(APP_MESSAGE_ENDPOINT, since)
+    assert _reply(phone, 0x41) == NACK
 
 
 def _reply(phone, transaction, timeout=10):

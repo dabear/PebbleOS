@@ -189,10 +189,12 @@ Endpoints only accept messages from system and hybrid sessions.
 `PBL_PP_ENDPOINT_DEFINE_APP_MAIN()` and `PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER()`
 also accept them from app sessions: only the remote version and AppMessage
 endpoints do, and the meta endpoint, which only logs, so that an error a phone
-app sends back is never answered with another. The AppMessage receiver only delivers a message to the running
-app from the session the app replies on, the one `app_session` gives it, and
-lets the system nack it otherwise. Apps without an app session also hear from
-any system or hybrid session. Refused messages do not speed up the link.
+app sends back is never answered with another.
+
+The AppMessage receiver only delivers a message to the running app if it comes
+from the session the app replies on, the one `app_session_get_current()`
+returns. On any other session the system nacks a push, and ignores an ACK or
+NACK. Refused messages do not speed up the link.
 
 Messages for unknown endpoints, or from an app session to an endpoint that
 does not accept it, are answered on the meta endpoint (see {ref}`pp-meta`).
