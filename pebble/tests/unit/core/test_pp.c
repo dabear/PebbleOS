@@ -2,8 +2,11 @@
 /* SPDX-FileCopyrightText: 2026 Core Devices LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include "pp_private.h"
+
 #include <pbl/pp/session.h>
 #include <pbl/pp/transport.h>
+#include <pbl/util/uuid.h>
 
 #include <fake_kernel_malloc.h>
 #include <fake_sys_work.h>
@@ -29,8 +32,15 @@ static int s_system_events_open;
 static int s_system_events_closed;
 static int s_app_events_open;
 static int s_app_events_closed;
+static int s_remote_info_events;
+static enum pbl_pp_remote_os s_remote_info_os;
 
 void event_put(PebbleEvent *event) {
+  if (event->type == PEBBLE_REMOTE_APP_INFO_EVENT) {
+    ++s_remote_info_events;
+    s_remote_info_os = event->bluetooth.app_info_event.os;
+    return;
+  }
   if (event->type != PEBBLE_COMM_SESSION_EVENT) {
     return;
   }
@@ -62,6 +72,8 @@ PBL_TEST_SETUP(pp) {
   s_system_events_closed = 0;
   s_app_events_open = 0;
   s_app_events_closed = 0;
+  s_remote_info_events = 0;
+  s_remote_info_os = PBL_PP_REMOTE_OS_UNKNOWN;
 }
 
 PBL_TEST_TEARDOWN(pp) {
@@ -90,4 +102,37 @@ PBL_TEST(pp, hybrid_events) {
   pbl_test_assert_eq(s_system_events_closed, 1);
   pbl_test_assert_eq(s_app_events_open, 1);
   pbl_test_assert_eq(s_app_events_closed, 1);
+}
+
+static const Uuid s_app_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2,
+                                        0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x01);
+
+PBL_TEST(pp, app_session_events) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_uuid);
+  pbl_test_assert(app);
+  pbl_test_assert_eq(s_system_events_open, 1);
+  pbl_test_assert_eq(s_app_events_open, 1);
+
+  pbl_pp_session_close(app);
+  pbl_test_assert_eq(s_system_events_closed, 0);
+  pbl_test_assert_eq(s_app_events_closed, 1);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+
+  pbl_pp_session_close(system);
+}
+
+PBL_TEST(pp, remote_info_events) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_uuid);
+
+  pbl_pp__session_set_remote_os(app, PBL_PP_REMOTE_OS_IOS);
+  pbl_test_assert_eq(s_remote_info_events, 0);
+
+  pbl_pp__session_set_remote_os(system, PBL_PP_REMOTE_OS_ANDROID);
+  pbl_test_assert_eq(s_remote_info_events, 1);
+  pbl_test_assert_eq(s_remote_info_os, PBL_PP_REMOTE_OS_ANDROID);
+
+  pbl_pp_session_close(app);
+  pbl_pp_session_close(system);
 }

@@ -4,6 +4,7 @@
 #include <pbl/crc/crc.h>
 #include <pbl/fs/fs.h>
 #include <pbl/kernel/assert.h>
+#include <pbl/kernel/section.h>
 #include <pbl/logging/logging.h>
 #include <pbl/pp/protocol.h>
 #include <pbl/pp/send.h>
@@ -607,4 +608,38 @@ PBL_TEST(data_logging, send_session_medium) {
 // Test using the endpoint to empty a session using small, odd item sizes.
 PBL_TEST(data_logging, send_session_small) {
   prv_endpoint_test(true /*buffered*/, 19, 45);
+}
+
+// ----------------------------------------------------------------------------------------
+// Only closing a system session resets the sessions' state.
+PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
+
+static void prv_notify_closed(struct pbl_pp_session *session) {
+  PBL_ITERABLE_SECTION_FOREACH(const struct pbl_pp_session_listener, pp_listeners, l) {
+    l->callback(session, PBL_PP_SESSION_CLOSED, l->user_data);
+  }
+}
+
+static void prv_app_transport_send_next(struct pbl_pp_session *session) {
+}
+
+static const struct pbl_pp_transport s_app_transport = {
+  .name = "app",
+  .send_next = prv_app_transport_send_next,
+};
+
+PBL_TEST(data_logging, app_session_close_ignored) {
+  const Uuid app_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2, 0x4e,
+                                 0x6f, 0x8f, 0x3b, 0x2c, 0x01);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_app_transport, &app_uuid);
+  pbl_test_assert(app);
+  fake_sys_work_callbacks_invoke_pending();
+
+  prv_notify_closed(app);
+  pbl_test_assert_eq(fake_sys_work_count_callbacks(), 0);
+  pbl_pp_session_close(app);
+
+  prv_notify_closed(s_session);
+  pbl_test_assert_eq(fake_sys_work_count_callbacks(), 1);
+  fake_sys_work_callbacks_invoke_pending();
 }
