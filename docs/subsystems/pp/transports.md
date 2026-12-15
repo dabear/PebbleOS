@@ -125,7 +125,8 @@ The watch speaks version 1 only, and ignores servers whose versions do not
 include it, whose meta is shorter or whose UUID is invalid. A server with the
 system UUID opens a hybrid session if the session type says so, and a system
 session otherwise. A server with any other UUID opens an app session bound to
-it, whatever its session type (0 or 1).
+it, whatever its session type (0 or 1). Recovery firmwares refuse those
+(`PP_TRANSPORT_GATT_SYSTEM_ONLY`), and only talk to the Pebble mobile app.
 
 The watch looks for up to 8 services. A new system server replaces the
 previous one, and a new server of an app replaces that app's previous one, as

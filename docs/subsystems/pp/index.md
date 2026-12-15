@@ -146,13 +146,16 @@ static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_e
 PBL_PP_SESSION_LISTENER_DEFINE(my_service, prv_session_cb, NULL);
 ```
 
-Data logging, analytics and the cache of the session's capabilities
-are listeners; they ignore app sessions, which `pbl_pp_session_is_app()`
-tells. Listeners run in the context of the transport,
+Data logging, analytics and the cache of capabilities are listeners. Data
+logging and analytics ignore app sessions, which `pbl_pp_session_is_app()`
+tells; the capabilities of an app session are cached for the watch app it is
+bound to only. Listeners run in the context of the transport,
 which may hold its own lock, so they must not block. Apps learn about
 sessions through `PEBBLE_COMM_SESSION_EVENT`, which a listener of the firmware
-(`pebble/src/core/pp.c`) puts for every session that opens or closes, with
-`is_system` false for app sessions.
+(`pebble/src/core/pp.c`) puts for every system or hybrid session that opens or
+closes. App sessions put none: they stand for one phone app, not for the
+connection of the phone, so a phone app going away does not tell every app
+that the phone is gone.
 
 ## Main thread
 
@@ -185,9 +188,10 @@ PBL_PP_ENDPOINT_DEFINE(PBL_PP_ENDPOINT_PING, prv_ping_handler);
 Endpoints only accept messages from system and hybrid sessions.
 `PBL_PP_ENDPOINT_DEFINE_APP_MAIN()` and `PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER()`
 also accept them from app sessions: only the remote version and AppMessage
-endpoints do. The AppMessage receiver only delivers a message from an app
-session to the app the session is bound to, and lets the system nack it
-otherwise.
+endpoints do. The AppMessage receiver only delivers a message to the running
+app from the session the app replies on, the one `app_session` gives it, and
+lets the system nack it otherwise. Apps without an app session also hear from
+any system or hybrid session. Refused messages do not speed up the link.
 
 Messages for unknown endpoints, or from an app session to an endpoint that
 does not accept it, are answered on the meta endpoint (see {ref}`pp-meta`).
