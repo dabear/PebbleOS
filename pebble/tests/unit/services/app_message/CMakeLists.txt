@@ -7,6 +7,7 @@ pebble_unit_test(test_app_message_receiver
     pebble/src/applib/app_message/app_message_receiver.c
     pebble/src/services/app_message/app_message_receiver.c
     pebble/src/services/app_inbox_service/service.c
+    pebble/src/services/app_session/app_session.c
   OVERRIDES applib_malloc
 )
 
