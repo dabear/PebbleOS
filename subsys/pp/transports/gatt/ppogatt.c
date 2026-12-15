@@ -28,9 +28,9 @@
 #include <host/ble_gap.h>
 #include <host/ble_hs.h>
 
-//! How many PPoGATT services of the phone are looked for. Only the host's system one counts, but
-//! iOS keeps the service of an app that crashed for a while next to the one of its new run.
-#define FORWARD_SERVICES_MAX 4
+//! How many PPoGATT services of the phone are looked for: the host's system one, one per phone app
+//! talking to its watch app, and the stale ones iOS keeps for a while after an app crashed.
+#define FORWARD_SERVICES_MAX 8
 
 static const ble_uuid128_t s_forward_svc_uuid = PPOGATT_UUID128_INIT(PPOGATT_SERVICE_UUID);
 static const ble_uuid128_t s_forward_data_uuid =
@@ -156,6 +156,9 @@ typedef struct PPoGATTClient {
   //! Whether the PPoGATT server transports "System", "App" or "Hybrid" PP sessions.
   enum pbl_pp_destination destination;
 
+  //! Watch app an "App" server is bound to.
+  Uuid app_uuid;
+
   //! Session of the client, opened and closed by it.
   struct pbl_pp_session *session;
 
@@ -199,6 +202,7 @@ static uint16_t s_reversed_active_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static void prv_send_next_packets(PPoGATTClient *client);
 static void prv_start_reset(PPoGATTClient *client);
 static const struct pbl_pp_transport s_transport;
+static const struct pbl_pp_transport s_app_transport;
 static void prv_request_meta_rediscovery(PPoGATTClient *client);
 static void prv_reversed_take_over(PPoGATTClient *client);
 static void prv_rx_ack_fn(struct pbl_work *work);
@@ -466,16 +470,34 @@ static PPoGATTClient *prv_find_forward_client_with_instance(uint8_t instance) {
 
 // -------------------------------------------------------------------------------------------------
 
+static bool prv_is_accepted_forward_client(const PPoGATTClient *client) {
+  return (client->role == PPoGATTRoleForward && client->state >= StateDisconnectedSubscribingData);
+}
+
 //! A forward client whose service proved to be the system one.
 static bool prv_forward_accepted_filter_callback(ListNode *found_node, void *data) {
   const PPoGATTClient *client = (const PPoGATTClient *)found_node;
-  return (client->role == PPoGATTRoleForward && client != data &&
-          client->state >= StateDisconnectedSubscribingData);
+  return (prv_is_accepted_forward_client(client) && client != data &&
+          client->destination != PBL_PP_DESTINATION_APP);
 }
 
 static PPoGATTClient *prv_find_accepted_forward_client(const PPoGATTClient *other_than) {
   return (PPoGATTClient *)list_find((ListNode *)s_ppogatt_head,
                                     prv_forward_accepted_filter_callback, (void *)other_than);
+}
+
+//! Another forward client whose service proved to be that of the same app as @p data.
+static bool prv_forward_same_app_filter_callback(ListNode *found_node, void *data) {
+  const PPoGATTClient *client = (const PPoGATTClient *)found_node;
+  const PPoGATTClient *other = data;
+  return (prv_is_accepted_forward_client(client) && client != other &&
+          client->destination == PBL_PP_DESTINATION_APP &&
+          uuid_equal(&client->app_uuid, &other->app_uuid));
+}
+
+static PPoGATTClient *prv_find_accepted_forward_client_same_app(const PPoGATTClient *client) {
+  return (PPoGATTClient *)list_find((ListNode *)s_ppogatt_head,
+                                    prv_forward_same_app_filter_callback, (void *)client);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -603,7 +625,10 @@ static void prv_handle_reset_request(PPoGATTClient *client) {
 
 static void prv_handle_reset_complete(PPoGATTClient *client, const PPoGATTPacket *packet,
                                       uint16_t payload_length) {
-  struct pbl_pp_session *session = pbl_pp_session_open(&s_transport, client->destination);
+  struct pbl_pp_session *session =
+      (client->destination == PBL_PP_DESTINATION_APP)
+          ? pbl_pp_session_open_app(&s_app_transport, &client->app_uuid)
+          : pbl_pp_session_open(&s_transport, client->destination);
   if (!session) {
     prv_delete_client(client, false /* is_disconnected */, DeleteReason_CouldntOpenSession);
     return;
@@ -859,8 +884,8 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
   if (meta->ppogatt_min_version > PPOGATT_VERSION || meta->ppogatt_max_version < PPOGATT_VERSION) {
     goto handle_error;
   }
-  if (!uuid_is_system(&meta->app_uuid)) {
-    PBL_LOG_ERR("Not the system service");
+  if (uuid_is_invalid(&meta->app_uuid)) {
+    PBL_LOG_ERR("Invalid app UUID");
     goto handle_error;
   }
 
@@ -868,7 +893,15 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
     PBL_LOG_ERR("Invalid session type %u", meta->pp_session_type);
     goto handle_error;
   }
-  const PPoGATTSessionType session_type = meta->pp_session_type;
+
+  // The session type only applies to the system UUID: any other UUID is a phone app talking to
+  // its watch app, whatever the type says, so that it never gets a system or hybrid session.
+  const Uuid app_uuid = meta->app_uuid;
+  enum pbl_pp_destination destination = PBL_PP_DESTINATION_APP;
+  if (uuid_is_system(&app_uuid)) {
+    destination = (meta->pp_session_type == PPoGATTSessionType_Hybrid) ? PBL_PP_DESTINATION_HYBRID
+                                                                       : PBL_PP_DESTINATION_SYSTEM;
+  }
 
   // Save data needed across the the lock release
   const uint8_t instance = client->fwd.instance;
@@ -889,12 +922,18 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
   }
 
   if (e == 0) {
-    // Delete any existing client, last one wins.
+    client->destination = destination;
+    client->app_uuid = app_uuid;
+
+    // Delete the existing client of the same peer, last one wins: system servers replace system
+    // servers, an app's server replaces that app's.
     // iOS behavior is a bit strange when it comes to service persistence. When an app crashes or
     // gets killed through Xcode, the service records persist. When the app is relaunched again,
     // a new service will get added again. The old one remains when it was killed through Xcode
     // before. The old one seems to go away *after* the new one gets added in the crash scenario.
-    PPoGATTClient *existing_client = prv_find_accepted_forward_client(client);
+    PPoGATTClient *existing_client = (destination == PBL_PP_DESTINATION_APP)
+                                         ? prv_find_accepted_forward_client_same_app(client)
+                                         : prv_find_accepted_forward_client(client);
     if (existing_client) {
       PBL_LOG_ERR("Found another PPoGATT server. Keeping only the last one.");
       prv_delete_client(existing_client, true /* is_disconnected */, DeleteReason_DuplicateServer);
@@ -902,8 +941,6 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
     client->state = StateDisconnectedSubscribingData;
     // Reset retry counter on success
     client->meta_read_retries = 0;
-    client->destination = (session_type == PPoGATTSessionType_Hybrid) ? PBL_PP_DESTINATION_HYBRID
-                                                                      : PBL_PP_DESTINATION_SYSTEM;
     return;
   }
 
@@ -1742,6 +1779,17 @@ static void prv_transport_set_responsiveness(struct pbl_pp_session *session,
 static const struct pbl_pp_transport s_transport = {
   .name = "PPoGATT",
   .priority = 2U,
+  .send_next = prv_transport_send_next,
+  .close = prv_transport_close,
+  .reset = prv_transport_reset,
+  .set_responsiveness = prv_transport_set_responsiveness,
+};
+
+//! Carries the app sessions, which coexist with the system session and each other.
+static const struct pbl_pp_transport s_app_transport = {
+  .name = "PPoGATT app",
+  .priority = 0U,
+  .shared = true,
   .send_next = prv_transport_send_next,
   .close = prv_transport_close,
   .reset = prv_transport_reset,
