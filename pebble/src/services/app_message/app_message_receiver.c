@@ -55,6 +55,8 @@ typedef struct {
 
 //! Nacks a push on the session it came from. Sends from the kernel, not through the app's syscall:
 //! the session may be one the running app does not reply on.
+//! Best effort: runs on the system work queue, which must not wait for a phone app to make room in
+//! the send buffers all sessions share. Without a NACK, the phone's transaction times out.
 static void prv_system_nack_handler(struct pbl_pp_session *session, const uint8_t *data,
                                     size_t length) {
   if (length < sizeof(AppMessageHeader)) {
@@ -72,8 +74,11 @@ static void prv_system_nack_handler(struct pbl_pp_session *session, const uint8_
       .transaction_id = header->transaction_id,
     },
   };
-  pbl_pp_send(session, APP_MESSAGE_ENDPOINT_ID, (const uint8_t *)&nack, sizeof(nack),
-              PBL_PP_DEFAULT_TIMEOUT_MS);
+  const int rc = pbl_pp_send(session, APP_MESSAGE_ENDPOINT_ID, (const uint8_t *)&nack, sizeof(nack),
+                             0 /* timeout_ms */);
+  if (rc != 0) {
+    PBL_LOG_WRN("Dropped the NACK of transaction %u (%d)", header->transaction_id, rc);
+  }
 }
 
 static bool prv_fwd_prepare(AppMessageReceiver *rcv, struct pbl_pp_session *session,

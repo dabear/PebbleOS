@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2024 Google LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <errno.h>
+
 #include <pbl/bluetooth/responsiveness.h>
 #include <pbl/pp/endpoint.h>
 
@@ -128,8 +130,18 @@ static struct {
   int count;
 } s_sent;
 
+//! Whether the send buffers, which all sessions share, are full.
+static bool s_send_buffers_full;
+static int s_send_attempts;
+
 int pbl_pp_send(struct pbl_pp_session *session, uint16_t endpoint_id, const uint8_t *data,
                 size_t length, uint32_t timeout_ms) {
+  // The system work queue sends: it must not wait for room.
+  pbl_test_assert_eq(timeout_ms, 0);
+  s_send_attempts++;
+  if (s_send_buffers_full) {
+    return -EAGAIN;
+  }
   pbl_test_assert_eq(length, sizeof(s_sent.message));
   s_sent.session = session;
   s_sent.endpoint_id = endpoint_id;
@@ -234,6 +246,8 @@ static void prv_reset_receivers(void) {
   RESET_FAKE(app_install_mark_prioritized);
   s_fast_link_requests = 0;
   s_sent = (typeof(s_sent)){};
+  s_send_buffers_full = false;
+  s_send_attempts = 0;
 }
 
 PBL_TEST_SETUP(app_message_receiver) {
@@ -298,6 +312,28 @@ PBL_TEST(app_message_receiver, receive_push_but_inbox_not_opened) {
   prv_process_events();
   pbl_test_assert(!s_kernel_receiver_is_receiving);
   pbl_test_assert(s_kernel_receiver_finish_called);
+  prv_assert_nack_sent(s_session);
+}
+
+PBL_TEST(app_message_receiver, nack_dropped_without_waiting_when_send_buffers_are_full) {
+  s_send_buffers_full = true;
+
+  struct pbl_pp_receiver *r =
+      s_rcv_imp->prepare(s_session, &s_app_message_endpoint, sizeof(AppMessagePush));
+  s_rcv_imp->write(r, (const uint8_t *)&s_push, sizeof(s_push));
+  s_rcv_imp->finish(r);
+  prv_process_events();
+
+  // Tried once, not again later.
+  pbl_test_assert_eq(s_send_attempts, 1);
+  pbl_test_assert_eq(s_sent.count, 0);
+
+  // The next push is nacked once there is room.
+  prv_reset_receivers();
+  r = s_rcv_imp->prepare(s_session, &s_app_message_endpoint, sizeof(AppMessagePush));
+  s_rcv_imp->write(r, (const uint8_t *)&s_push, sizeof(s_push));
+  s_rcv_imp->finish(r);
+  prv_process_events();
   prv_assert_nack_sent(s_session);
 }
 
