@@ -587,6 +587,16 @@ static void prv_start_reset(PPoGATTClient *client) {
       return;
     }
 
+    if (client->destination == PBL_PP_DESTINATION_APP) {
+      // The link and the disconnect counter are the system session's: only stall, until the
+      // phone app sends a reset request.
+      client->state = StateConnectedClosedAwaitingResetCompleteSelfInitiatedResetStalled;
+      client->out.ack_timeout_state = AckTimeoutState_Inactive;
+      prv_update_ack_timer();
+      PBL_LOG_WRN("App service not responding, stalled");
+      return;
+    }
+
     if (++s_disconnect_counter > PPOGATT_DISCONNECT_COUNT_MAX) {
       // If we have disconnected too many times, do not disconnect and leave the client in a
       // "stalled" state, so that we have the option to "unstall" by sending a remote reset
@@ -639,7 +649,9 @@ static void prv_handle_reset_complete(PPoGATTClient *client, const PPoGATTPacket
   // Possibly successful disconnect?
   if (s_disconnect_counter) {
   }
-  pbl_pp_gatt_reset_disconnect_counter();
+  if (client->destination != PBL_PP_DESTINATION_APP) {
+    pbl_pp_gatt_reset_disconnect_counter();
+  }
   client->resets_counter = 0;
 
   if (PBL_LIKELY(client->state == StateConnectedClosedAwaitingResetCompleteSelfInitiatedReset)) {
@@ -1854,6 +1866,10 @@ const struct pbl_pp_transport *ppogatt_get_app_transport(void) {
 
 bool ppogatt_has_client(void) {
   return (prv_find_accepted_forward_client(nullptr) != nullptr);
+}
+
+uint8_t ppogatt_get_disconnect_counter(void) {
+  return s_disconnect_counter;
 }
 
 uint32_t ppogatt_client_count(void) {
