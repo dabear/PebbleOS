@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2024 Google LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <errno.h>
+
 #include <pbl/bluetooth/responsiveness.h>
 #include <pbl/pp/endpoint.h>
 
@@ -46,6 +48,14 @@ FAKE_VOID_FUNC(app_install_mark_prioritized, AppInstallId, bool);
 
 AppInstallId app_manager_get_current_app_id(void) {
   return INSTALL_ID_INVALID;
+}
+
+const PebbleProcessMd *app_manager_get_current_app_md(void) {
+  return nullptr;
+}
+
+int pbl_pp_session_get_app_uuid(const struct pbl_pp_session *session, Uuid *app_uuid) {
+  return -EINVAL;
 }
 
 static uint8_t s_app_message_pp_buffer[BUFFER_SIZE];

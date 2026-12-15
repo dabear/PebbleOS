@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2024 Google LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <errno.h>
 #include <stdint.h>
 
 #include <pbl/analytics/analytics.h>
@@ -9,6 +10,7 @@
 #include <pbl/pp/endpoint.h>
 #include <pbl/pp/session.h>
 #include <pbl/util/math.h>
+#include <pbl/util/uuid.h>
 
 #include <pebble/applib/app_message/app_message_internal.h>
 #include <pebble/process_management/app_install_manager.h>
@@ -67,6 +69,23 @@ static bool prv_fwd_prepare(AppMessageReceiver *rcv, struct pbl_pp_session *sess
   return true;
 }
 
+//! An app session only reaches the app it is bound to; other sessions reach the running app.
+static bool prv_may_reach_running_app(struct pbl_pp_session *session) {
+  Uuid bound_uuid;
+  const int rc = pbl_pp_session_get_app_uuid(session, &bound_uuid);
+
+  if (rc == -EINVAL) {
+    return true;
+  }
+  if (rc != 0) {
+    return false;
+  }
+
+  const PebbleProcessMd *md = app_manager_get_current_app_md();
+
+  return (md != nullptr) && uuid_equal(&md->uuid, &bound_uuid);
+}
+
 static void prv_write(const uint8_t *data, size_t length) {
   app_inbox_service_write(AppInboxServiceTagAppMessageReceiver, data, length);
 }
@@ -101,7 +120,13 @@ static struct pbl_pp_receiver *prv_app_message_receiver_prepare(
   // - the watchapp does not have App Message context opened
   // - there is no more space in the buffer that the app had allocated for it,
   // - the inbox is already being written to (by another session) -- should be very rare
-  if (app_inbox_service_begin(AppInboxServiceTagAppMessageReceiver, total_size, session)) {
+  // Messages that may not reach the app are left to the system receiver, which nacks pushes.
+  const bool may_reach_app = prv_may_reach_running_app(session);
+  if (!may_reach_app) {
+    PBL_LOG_DBG("App session not bound to the running app");
+  }
+  if (may_reach_app &&
+      app_inbox_service_begin(AppInboxServiceTagAppMessageReceiver, total_size, session)) {
     rcv->is_writing_to_app_inbox = true;
 
     // Log most recent communication timestamp
@@ -177,4 +202,5 @@ const struct pbl_pp_receiver_api g_app_message_receiver_implementation = {
   .cleanup = prv_app_message_receiver_cleanup,
 };
 
-PBL_PP_ENDPOINT_DEFINE_RECEIVER(PBL_PP_ENDPOINT_APP_MESSAGE, g_app_message_receiver_implementation);
+PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER(PBL_PP_ENDPOINT_APP_MESSAGE,
+                                    g_app_message_receiver_implementation);
