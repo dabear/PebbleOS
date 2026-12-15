@@ -1297,13 +1297,12 @@ PBL_TEST(ppogatt, unsubscribe_when_no_memory_for_comm_session) {
 }
 
 //! Takes a service of the phone from its discovery to an open session.
-static void prv_open_service(uint8_t instance, const PPoGATTMeta *meta) {
+static void prv_open_discovered_service(uint8_t instance, const PPoGATTMeta *meta) {
   const pbl_bt_characteristic_t data = s_characteristics[instance][PBL_PP_GATT_CHARACTERISTIC_DATA];
   const pbl_bt_characteristic_t meta_chr =
       s_characteristics[instance][PBL_PP_GATT_CHARACTERISTIC_META];
   const int open_count = fake_comm_session_open_call_count();
 
-  pbl_pp_gatt_handle_service_discovered(instance);
   fake_gatt_client_op_assert_read(meta_chr);
   prv_handle_read_or_notification(meta_chr, (const uint8_t *)meta, sizeof(*meta), 0);
   fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
@@ -1312,6 +1311,11 @@ static void prv_open_service(uint8_t instance, const PPoGATTMeta *meta) {
   prv_receive_reset_complete(data);
   prv_assert_sent_reset_complete(data);
   pbl_test_assert_eq(fake_comm_session_open_call_count(), open_count + 1);
+}
+
+static void prv_open_service(uint8_t instance, const PPoGATTMeta *meta) {
+  pbl_pp_gatt_handle_service_discovered(instance);
+  prv_open_discovered_service(instance, meta);
 }
 
 static void prv_send_acknowledged(struct pbl_pp_session *session, pbl_bt_characteristic_t data,
@@ -1517,6 +1521,65 @@ PBL_TEST(ppogatt, unresponsive_app_service_keeps_the_link_and_system_session) {
   prv_receive_reset_complete(app_data);
   prv_assert_app_session(&s_meta_app.app_uuid);
   pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+}
+
+//! Finds the services of the system and of an app, and lets the one of the app stall.
+static void prv_discover_system_and_stalled_app(void) {
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  prv_open_discovered_service(0, &s_meta_system);
+  prv_service_discovered(1, 0);
+  prv_open_discovered_service(1, &s_meta_app);
+  prv_service_discovered(2, -ENOENT);
+
+  prv_time_out_until_resets_run_out(prv_assert_app_session(&s_meta_app.app_uuid),
+                                    s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA]);
+  pbl_test_assert_eq(ppogatt_client_count(), 2);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+}
+
+PBL_TEST(ppogatt, stalled_app_client_reclaimed_on_disconnect) {
+  prv_discover_system_and_stalled_app();
+
+  // What the gateway does when the phone disconnects, then connects.
+  pbl_pp_gatt_destroy();
+  pbl_test_assert_eq(ppogatt_client_count(), 0);
+  pbl_pp_gatt_create();
+
+  // The service starts over, with all its resets.
+  prv_discover_system_and_stalled_app();
+}
+
+PBL_TEST(ppogatt, stalled_app_client_reclaimed_when_its_service_moved_or_is_gone) {
+  prv_discover_system_and_stalled_app();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+
+  pbl_pp_gatt_handle_services_changed();
+  prv_service_discovered(1, 0);
+  pbl_test_assert_eq(ppogatt_client_count(), 2);
+  prv_open_discovered_service(1, &s_meta_app);
+  prv_time_out_until_resets_run_out(prv_assert_app_session(&s_meta_app.app_uuid),
+                                    s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA]);
+
+  pbl_pp_gatt_handle_services_changed();
+  prv_service_discovered(1, -ENOENT);
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+}
+
+PBL_TEST(ppogatt, stalled_app_client_whose_service_stays_restarts_on_reset_request) {
+  const pbl_bt_characteristic_t app_data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  prv_discover_system_and_stalled_app();
+
+  // Found where it was, which is not reported: it stays stalled.
+  pbl_pp_gatt_handle_services_changed();
+  pbl_test_assert_eq(ppogatt_client_count(), 2);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+
+  prv_receive_reset_request(app_data);
+  prv_assert_sent_reset_complete(app_data);
+  prv_receive_reset_complete(app_data);
+  prv_send_acknowledged(prv_assert_app_session(&s_meta_app.app_uuid), app_data, 0);
 }
 
 PBL_TEST(ppogatt, app_service_reset_keeps_the_disconnect_counter) {
