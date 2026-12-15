@@ -13,8 +13,11 @@
 FAKE_VOID_FUNC(sys_pbl_analytics_timer_start, enum pbl_analytics_key);
 FAKE_VOID_FUNC(sys_pbl_analytics_timer_stop, enum pbl_analytics_key);
 
+static bool s_is_app;
+
 bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
-  return false;
+  pbl_test_assert_ptr_eq(session, SESSION);
+  return s_is_app;
 }
 
 PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
@@ -33,6 +36,7 @@ PBL_TEST_SETUP(pp_analytics) {
   RESET_FAKE(sys_pbl_analytics_timer_start);
   RESET_FAKE(sys_pbl_analytics_timer_stop);
   FFF_RESET_HISTORY();
+  s_is_app = false;
 }
 
 PBL_TEST(pp_analytics, opened) {
@@ -53,6 +57,14 @@ PBL_TEST(pp_analytics, closed) {
   pbl_test_assert_eq(sys_pbl_analytics_timer_stop_fake.call_count, 1);
   pbl_test_assert_eq(sys_pbl_analytics_timer_stop_fake.arg0_val,
                      PBL_ANALYTICS_KEY(connectivity_connected_time_ms));
+}
+
+PBL_TEST(pp_analytics, app_session_ignored) {
+  s_is_app = true;
+  prv_notify(PBL_PP_SESSION_OPENED);
+  prv_notify(PBL_PP_SESSION_CLOSED);
+  pbl_test_assert_eq(sys_pbl_analytics_timer_start_fake.call_count, 0);
+  pbl_test_assert_eq(sys_pbl_analytics_timer_stop_fake.call_count, 0);
 }
 
 PBL_TEST(pp_analytics, other_events) {
