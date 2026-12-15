@@ -66,8 +66,13 @@ void pbl_pp_session_set_capabilities(struct pbl_pp_session *session, uint32_t ca
   }
 }
 
+static bool prv_find_system_filter(ListNode *found_node, void *data) {
+  return ((const struct pbl_pp_session *)found_node)->destination != PBL_PP_DESTINATION_APP;
+}
+
 struct pbl_pp_session *pbl_pp_session_get_system(void) {
-  return s_session_head;
+  return (struct pbl_pp_session *)list_find((ListNode *)s_session_head, prv_find_system_filter,
+                                            nullptr);
 }
 
 struct pbl_pp_session *pbl_pp_session_get_app(void) {
