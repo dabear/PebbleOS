@@ -3,7 +3,7 @@
 The Pebble protocol carries messages between the watch and the Pebble mobile
 app (notifications, firmware updates, app installs, settings sync, ...),
 which also relays what third party phone apps exchange with their watch
-apps. Every
+apps. Those may also talk to their watch app over a session of their own. Every
 message is addressed to an *endpoint*, a 16-bit ID naming the service that
 handles it, such as Put Bytes or BlobDB.
 
@@ -134,6 +134,7 @@ subsystem collects listeners at link time and calls each for every event:
 | `PBL_PP_SESSION_OPENED` | The session opened |
 | `PBL_PP_SESSION_CLOSED` | The session is closing; it is still valid during the call |
 | `PBL_PP_SESSION_CAPABILITIES` | The phone announced the session's capabilities |
+| `PBL_PP_SESSION_REMOTE_INFO` | The phone told the operating system it runs |
 
 ```c
 static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_event event,
@@ -186,11 +187,11 @@ PBL_PP_ENDPOINT_DEFINE(PBL_PP_ENDPOINT_PING, prv_ping_handler);
 | `PBL_PP_ENDPOINT_DEFINE_MAIN()` | The same, on the main thread, for handlers whose events must stay ordered with `PEBBLE_COMM_SESSION_EVENT` |
 | `PBL_PP_ENDPOINT_DEFINE_RECEIVER()` | A receiver of the endpoint's own buffers the message, such as Put Bytes into its download buffer or AppMessage into the app's inbox |
 
-Endpoints only accept messages from system and hybrid sessions.
-`PBL_PP_ENDPOINT_DEFINE_APP_MAIN()` and `PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER()`
-also accept them from app sessions: only the remote version and AppMessage
-endpoints do, and the meta endpoint, which only logs, so that an error a phone
-app sends back is never answered with another.
+By default, endpoints only accept messages from system and hybrid sessions.
+Those defined with `PBL_PP_ENDPOINT_DEFINE_APP_MAIN()`, the remote version
+endpoint, and `PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER()`, the AppMessage endpoint,
+also accept them from app sessions. So does the meta endpoint, which only logs,
+so that an error a phone app sends back is never answered with another.
 
 The AppMessage receiver only delivers a message to the running app if it comes
 from the session the app replies on, the one `app_session_get_current()`

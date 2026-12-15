@@ -122,7 +122,7 @@ v2 one; it then has no capabilities. A response shorter than v1 is ignored.
 
 The phone OS, `enum pbl_pp_remote_os`, is unknown (0), iOS (1), Android
 (2), macOS (3), Linux (4) or Windows (5). It reaches the rest of the firmware
-in `PEBBLE_REMOTE_APP_INFO_EVENT`.
+in `PEBBLE_REMOTE_APP_INFO_EVENT`, except that of app sessions, which put none.
 
 ### Capabilities
 
