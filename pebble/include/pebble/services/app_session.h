@@ -18,7 +18,8 @@
 /**
  * @brief Get the session serving the running watch app.
  *
- * For apps that use PebbleKit JS this is the system session.
+ * For apps that use PebbleKit JS this is the system session. Other apps get the app session bound
+ * to their UUID, or else the hybrid session.
  *
  * @return The session, or NULL if none can serve the app.
  */
