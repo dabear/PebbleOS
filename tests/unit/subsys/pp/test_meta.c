@@ -56,6 +56,12 @@ PBL_TEST(meta, endpoint) {
   fake_transport_assert_nothing_sent(s_transport);
 }
 
+PBL_TEST(meta, endpoint_accepts_app_sessions) {
+  // Else the meta error of a phone app would be answered with a Disallowed one, and so on.
+  pbl_test_assert(pbl_pp_endpoint_0x0000.app_access);
+  pbl_test_assert_eq(pbl_pp_endpoint_0x0000.task, PBL_PP_HANDLER_BG);
+}
+
 PBL_TEST(meta, send_corrupted_message) {
   pbl_pp__meta_send_error(s_session, PBL_PP__META_CORRUPTED, 0x1234);
 
