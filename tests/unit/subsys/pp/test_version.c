@@ -159,3 +159,8 @@ PBL_TEST(version, v2_response_has_no_capabilities) {
   pbl_test_assert_eq(s_set_capabilities_count, 1);
   pbl_test_assert_eq(s_capabilities, 0);
 }
+
+PBL_TEST(version, app_sessions_allowed) {
+  pbl_test_assert_eq(pbl_pp_endpoint_0x0011.id, PBL_PP_ENDPOINT_REMOTE_VERSION);
+  pbl_test_assert(pbl_pp_endpoint_0x0011.app_access);
+}
