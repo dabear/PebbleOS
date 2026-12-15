@@ -31,6 +31,7 @@ uint32_t pbl_pp_session_get_capabilities(const struct pbl_pp_session *session) {
 }
 
 FAKE_VALUE_FUNC(struct pbl_pp_session *, app_session_get_current);
+FAKE_VALUE_FUNC(bool, pbl_pp_session_is_app, const struct pbl_pp_session *);
 FAKE_VALUE_FUNC(int, pbl_settings_open, struct pbl_settings_file *, const char *, int);
 FAKE_VOID_FUNC(pbl_settings_close, struct pbl_settings_file *);
 FAKE_VALUE_FUNC(int, pbl_settings_get, struct pbl_settings_file *, const void *, size_t, void *,
