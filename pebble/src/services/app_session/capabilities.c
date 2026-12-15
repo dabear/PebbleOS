@@ -5,6 +5,7 @@
 #include <pbl/kernel/mutex.h>
 #include <pbl/settings/settings.h>
 #include <pbl/util/units.h>
+#include <pbl/util/uuid.h>
 
 #include <pebble/core/events.h>
 #include <pebble/process_management/app_install_types.h>
@@ -55,10 +56,11 @@ bool app_session_has_capability(enum pbl_pp_capability capability) {
   }
 
   uint64_t new_capabilities = cached_capabilities;
-  // App sessions update the cache once their capabilities are known, see prv_session_cb().
-  if (app_session && !pbl_pp_session_is_app(app_session)) {
-    // Connected, grab fresh capabilities data:
-    new_capabilities = pbl_pp_session_get_capabilities(app_session);
+  const uint64_t live_capabilities = pbl_pp_session_get_capabilities(app_session);
+  // Connected, grab fresh capabilities data. Those of an app session, bound to the running app,
+  // are unknown until it announces some, see prv_session_cb().
+  if (app_session && (!pbl_pp_session_is_app(app_session) || live_capabilities != 0U)) {
+    new_capabilities = live_capabilities;
 
     if (file_open && (new_capabilities != cached_capabilities)) {
       pbl_settings_set(&settings_file, &app_uuid, sizeof(app_uuid), &new_capabilities,
@@ -153,10 +155,14 @@ static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_e
 
   const uint64_t flags = pbl_pp_session_get_capabilities(session);
   Uuid app_uuid;
+  Uuid running_uuid;
 
-  // The phone app of an app session only speaks for its watch app.
+  // Any phone app may claim any UUID: an app session only speaks for its watch app while it runs.
   if (pbl_pp_session_get_app_uuid(session, &app_uuid) == 0) {
-    prv_set_app_capabilities(&app_uuid, flags);
+    if (process_manager_get_uuid(PebbleTask_App, &running_uuid) &&
+        uuid_equal(&running_uuid, &app_uuid)) {
+      prv_set_app_capabilities(&app_uuid, flags);
+    }
     return;
   }
 

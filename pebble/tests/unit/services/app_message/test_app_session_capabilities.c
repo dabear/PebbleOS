@@ -20,16 +20,22 @@ static const enum pbl_pp_capability s_live_capabilities = (PBL_PP_CAP_INFINITE_L
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static PebbleProcessMd s_app_md;
+static bool s_app_running;
 bool process_manager_get_uuid(PebbleTask task, Uuid *uuid) {
-  *uuid = s_app_md.uuid;
-  return true;
+  pbl_test_assert_eq(task, PebbleTask_App);
+  if (s_app_running) {
+    *uuid = s_app_md.uuid;
+  }
+  return s_app_running;
 }
 
+//! What the session announced, none until it does.
+static uint32_t s_session_capabilities;
 uint32_t pbl_pp_session_get_capabilities(const struct pbl_pp_session *session) {
   if (!session) {
     return 0;
   }
-  return s_live_capabilities;
+  return s_session_capabilities;
 }
 
 FAKE_VALUE_FUNC(struct pbl_pp_session *, app_session_get_current);
@@ -106,6 +112,8 @@ PBL_TEST_SETUP(app_session_capabilities) {
   pbl_settings_set_fake.custom_fake = prv_settings_file_set;
   pbl_pp_session_get_app_uuid_fake.return_val = -EINVAL;
   s_app_md = (PebbleProcessMd){};
+  s_app_running = true;
+  s_session_capabilities = s_live_capabilities;
   s_set_value = 0;
   s_set_key = (Uuid){};
 }
@@ -211,15 +219,45 @@ PBL_TEST(app_session_capabilities, app_session_unknown_capabilities_keep_cache) 
   prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
   app_session_get_current_fake.return_val = s_fake_app_session;
   pbl_pp_session_is_app_fake.return_val = true;
+  s_session_capabilities = 0;
 
   pbl_test_assert(app_session_has_capability(PBL_PP_CAP_EXTENDED_NOTIFICATIONS));
   pbl_test_assert(!app_session_has_capability(PBL_PP_CAP_INFINITE_LOG_DUMPING));
   pbl_test_assert_eq(pbl_settings_set_fake.call_count, 0);
 }
 
+PBL_TEST(app_session_capabilities, app_session_known_capabilities_used_by_its_app) {
+  prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
+  s_app_md.uuid = s_bound_uuid;
+  app_session_get_current_fake.return_val = s_fake_app_session;
+  pbl_pp_session_is_app_fake.return_val = true;
+  pbl_settings_set_fake.custom_fake = prv_settings_file_set_key;
+
+  // Announced before the app started, when they could not be cached.
+  pbl_test_assert(app_session_has_capability(PBL_PP_CAP_INFINITE_LOG_DUMPING));
+  pbl_test_assert(!app_session_has_capability(PBL_PP_CAP_EXTENDED_NOTIFICATIONS));
+  pbl_test_assert(pbl_settings_set_fake.call_count > 0);
+  pbl_test_assert_eq(s_set_value, s_live_capabilities);
+  pbl_test_assert_eq(memcmp(&s_set_key, &s_bound_uuid, sizeof(Uuid)), 0);
+}
+
+PBL_TEST(app_session_capabilities, app_session_capabilities_not_cached_for_other_apps) {
+  pbl_pp_session_get_app_uuid_fake.custom_fake = prv_get_bound_uuid;
+
+  // Another app runs.
+  prv_notify_capabilities(s_fake_app_session);
+  // No app runs.
+  s_app_running = false;
+  prv_notify_capabilities(s_fake_app_session);
+
+  pbl_test_assert_eq(pbl_settings_set_fake.call_count, 0);
+  pbl_test_assert_eq(pbl_settings_open_fake.call_count, 0);
+}
+
 PBL_TEST(app_session_capabilities, app_session_known_capabilities_cached_for_its_app) {
   pbl_settings_set_fake.custom_fake = prv_settings_file_set_key;
   pbl_pp_session_get_app_uuid_fake.custom_fake = prv_get_bound_uuid;
+  s_app_md.uuid = s_bound_uuid;
 
   prv_notify_capabilities(s_fake_app_session);
 
