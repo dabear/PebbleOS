@@ -23,8 +23,9 @@ import zipfile
 
 import pytest
 from harness.ble import FORWARD, PPOG_FORWARD_META, REVERSED
+from harness.ble.ppogatt import PPoGATT
 from harness.errors import WatchTimeout
-from pebble_harness.phone import Inbox
+from pebble_harness.phone import IOS, Inbox
 
 pytestmark = pytest.mark.integration_boards("qemu_pebble/m33")
 
@@ -100,6 +101,9 @@ REMOTE_VERSION_REPLY = (
 OPEN_S = 15.0
 QUIET_S = 6.0
 INSTALL_S = 120.0
+# The firmware gives an app service five uncompleted resets (each after two
+# acks time out, ~6 s apart) before stalling it.
+STALL_S = 90.0
 
 
 # --- The phone's app services -------------------------------------------------
@@ -408,6 +412,26 @@ class PluginService(AppService):
         self.link._loop.call_soon_threadsafe(self._ppog.request_reset)
 
 
+class SilentPPoGATT(PPoGATT):
+    """A PPoGATT that completes the reset handshake once, then acknowledges
+    no data and answers no further reset, as a phone app that hangs right
+    after its service opens."""
+
+    def _ack(self, sn):
+        pass
+
+    def receive(self, packet):
+        if self.is_open:
+            return
+        super().receive(packet)
+
+
+class SilentService(AppService):
+    """An app service that opens its session and then goes silent."""
+
+    transport = SilentPPoGATT
+
+
 class AppPhone:
     """A Bumble phone hosting the system PPoGATT service and, from the
     first connection on, the services of ``apps``."""
@@ -420,8 +444,12 @@ class AppPhone:
         ppogatt=FORWARD,
         versions=APP_META_VERSIONS,
         service=AppService,
+        os=None,
     ):
-        self.phone = phones(ppogatt=ppogatt, forward_meta=system_meta)
+        options = {"ppogatt": ppogatt, "forward_meta": system_meta}
+        if os is not None:
+            options["os"] = os
+        self.phone = phones(**options)
         self.link = self.phone.link
         self.versions = versions
         self.service_class = service
@@ -460,6 +488,22 @@ class AppPhone:
 
         self.link._run(add(), timeout)
         return box[0]
+
+    def unpublish(self, service, timeout=10.0):
+        """Remove one app service and tell the watch through Service Changed,
+        as a phone app does when it closes."""
+
+        async def remove():
+            server = self.link._device.gatt_server
+            start, end = service.service.handle, service.service.end_group_handle
+            server.services.remove(service.service)
+            server.attributes = [
+                a for a in server.attributes if not start <= a.handle <= end
+            ]
+            server.attributes_by_handle.clear()
+            await self.link._service_changed(start, end)
+
+        self.link._run(remove(), timeout)
 
     @property
     def pebble(self):
@@ -548,6 +592,31 @@ def _opened_count(dut, since):
     return len(
         [r for r in dut.logs.records[since:] if re.search(SESSION_OPENED_LOG, str(r))]
     )
+
+
+def _pong(phone, cookie, timeout=10.0):
+    """A ping on the system session, answered with its pong."""
+    since = phone.phone.inbox.mark()
+    phone.phone.send(PING_ENDPOINT, _ping(cookie))
+    pong = phone.phone.inbox.wait(PING_ENDPOINT, None, timeout, since)
+    assert pong == bytes([0x01]) + struct.pack(">I", cookie)
+
+
+def _iphone_ready(phone, watch):
+    """The iPhone once its pairing is dismissed and the watch subscribed to
+    ANCS and registered for AMS updates."""
+    watch.close_success()
+    phone.phone.ancs.wait_subscribed()
+    phone.phone.ams.wait_registered()
+    return phone
+
+
+def _ancs_still_works(phone):
+    """ANCS carries a notification while the app session is open."""
+    ancs = phone.phone.ancs
+    since = ancs.requests.mark()
+    notification = ancs.post("Itest")
+    ancs.wait_fetched(notification.uid, since=since)
 
 
 # --- Baseline: what a build that refuses app services does -------------------
@@ -838,4 +907,138 @@ def test_plugin_v1_handshake(dut, prompt, watch, phones, app_pbw):
         10,
         mark,
     )
+    _system_ok(dut, phone, since)
+
+
+# --- Android: app services and the reversed system session ------------------
+
+
+@restored_behaviour
+def test_reversed_system_app_service_added_after_link(
+    dut, prompt, watch, phones, app_pbw
+):
+    """With a reversed system session and no app service, the app's service
+    added after the link is up (through Service Changed) opens an app session
+    that Acks a push; removing the service closes it while the system session
+    stays up, and adding it again opens a fresh session."""
+    since = dut.logs.mark()
+    app_uuid = _pbw_uuid(app_pbw)
+    phone = AppPhone(phones, ppogatt=REVERSED).connect()
+    _install(dut, phone, app_pbw, prompt)
+    app = phone.publish_later(app_uuid)
+    assert app.wait_open()
+    assert _opened_count(dut, since) == 2
+    assert app.push(1, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    # Removing the service closes the app session; the system one stays up.
+    phone.unpublish(app)
+    dut.wait_for_log(APP_SESSION_CLOSED_LOG, OPEN_S, since)
+    _system_ok(dut, phone, since)
+    # A new service opens a new app session.
+    again = phone.publish_later(app_uuid)
+    assert again.wait_open()
+    assert again.push(2, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    _system_ok(dut, phone, since)
+
+
+@restored_behaviour
+def test_forward_two_app_services_one_removed(dut, prompt, watch, phones, app_pbw):
+    """Two app services on a forward system session, the second added later:
+    removing one closes only its session, and the other and the system carry
+    on."""
+    since = dut.logs.mark()
+    app_uuid = _pbw_uuid(app_pbw)
+    phone = AppPhone(phones, [app_uuid]).connect()
+    _install(dut, phone, app_pbw, prompt)
+    first = phone.services[0]
+    assert first.wait_open()
+    assert first.push(1, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    second = phone.publish_later(OTHER_UUID)
+    assert second.wait_open()
+    assert _opened_count(dut, since) == 3
+    # The other app is not running, so the system nacks for it.
+    assert second.push(2, OTHER_UUID, [(DATA_KEY, "[]")]) == NACK
+    phone.unpublish(second)
+    dut.wait_for_log(APP_SESSION_CLOSED_LOG, OPEN_S, since)
+    assert first.push(3, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    _system_ok(dut, phone, since)
+
+
+@restored_behaviour
+def test_misbehaving_app_service_stalls_system_unaffected(dut, phones):
+    """An app service that opens but then acknowledges nothing is reset until
+    it stalls; the BLE link and the system session, answering a ping before
+    and after, are left untouched."""
+    since = dut.logs.mark()
+    phone = AppPhone(phones, [STRANGER_UUID], service=SilentService).connect()
+    app = phone.services[0]
+    assert app.wait_open()
+    assert _opened_count(dut, since) == 2
+    _pong(phone, 1)
+    dut.wait_for_log(r"App service not responding, stalled", STALL_S, since)
+    assert phone.link.is_connected
+    _system_ok(dut, phone, since)
+    _pong(phone, 2)
+
+
+# --- iPhone: app services beside ANCS and AMS -------------------------------
+
+
+@restored_behaviour
+def test_iphone_forward_app_session_ancs(dut, prompt, watch, phones, app_pbw):
+    """On an iPhone with a forward system service, an app service opens beside
+    ANCS and AMS: a push is Acked on it, and a notification posted on ANCS
+    still draws the watch's fetch of it."""
+    since = dut.logs.mark()
+    app_uuid = _pbw_uuid(app_pbw)
+    phone = AppPhone(phones, [app_uuid], os=IOS).connect()
+    _iphone_ready(phone, watch)
+    _install(dut, phone, app_pbw, prompt)
+    app = phone.services[0]
+    assert app.wait_open()
+    assert app.push(1, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    _ancs_still_works(phone)
+    _system_ok(dut, phone, since)
+
+
+@restored_behaviour
+def test_iphone_reversed_system_forward_app_session_ancs(
+    dut, prompt, watch, phones, app_pbw
+):
+    """An iPhone whose Pebble app runs over a reversed PPoGATT session also
+    hosts a forward app service and ANCS and AMS: all three work at once."""
+    since = dut.logs.mark()
+    app_uuid = _pbw_uuid(app_pbw)
+    phone = AppPhone(phones, [app_uuid], ppogatt=REVERSED, os=IOS).connect()
+    _iphone_ready(phone, watch)
+    _install(dut, phone, app_pbw, prompt)
+    app = phone.services[0]
+    assert app.wait_open()
+    assert _opened_count(dut, since) == 2
+    assert app.push(1, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    _ancs_still_works(phone)
+    _system_ok(dut, phone, since)
+
+
+@restored_behaviour
+def test_iphone_stale_duplicate_app_service_replaced(
+    dut, prompt, watch, phones, app_pbw
+):
+    """Two services for the same app, as iOS leaves one behind after a crash:
+    the newer one works, the older is dropped, and the system session and ANCS
+    are unaffected."""
+    since = dut.logs.mark()
+    app_uuid = _pbw_uuid(app_pbw)
+    phone = AppPhone(phones, [app_uuid], os=IOS).connect()
+    _iphone_ready(phone, watch)
+    _install(dut, phone, app_pbw, prompt)
+    first = phone.services[0]
+    assert first.wait_open()
+    second = phone.publish_later(app_uuid)
+    assert second.wait_open()
+    dut.wait_for_log(DUPLICATE_LOG, OPEN_S, since)
+    assert second.push(1, app_uuid, [(DATA_KEY, "[]")]) == ACK
+    # The watch ignores the first service from now on.
+    assert not first.is_open or first.push(2, app_uuid, [(DATA_KEY, "[]")]) is None
+    assert dut.logs.find(APP_SESSION_CLOSED_LOG, since) is not None
+    _ancs_still_works(phone)
     _system_ok(dut, phone, since)
