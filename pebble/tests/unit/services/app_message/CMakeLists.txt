@@ -20,3 +20,8 @@ pebble_unit_test(test_app_session_capabilities
   SOURCES
     pebble/src/services/app_session/capabilities.c
 )
+
+pebble_unit_test(test_app_session
+  SOURCES
+    pebble/src/services/app_session/app_session.c
+)
