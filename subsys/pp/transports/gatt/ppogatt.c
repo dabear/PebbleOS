@@ -1766,12 +1766,30 @@ static void prv_forward_restart(void) {
   prv_forward_discover(0);
 }
 
+//! Whether the service is one of an app without a session, or whose app client stalled.
+static bool prv_forward_is_app_without_session(uint8_t instance) {
+  prv_lock();
+  const PPoGATTClient *client = prv_find_forward_client_with_instance(instance);
+  const bool is_app_without_session =
+      (client != nullptr && prv_is_accepted_forward_client(client))
+          ? (client->destination == PBL_PP_DESTINATION_APP && client->state != StateConnectedOpen)
+          : s_forward_searches[instance].stalled;
+  prv_unlock();
+  return is_app_without_session;
+}
+
 void pbl_pp_gatt_handle_services_changed(void) {
   PBL_ASSERTN(pbl_pp_main_is_current());
   // A service that is where it was keeps its session. One that is not there is still looked for,
-  // but not one that never was: the one before it is found first.
+  // but not one that never was: the one before it is found first. An app service without a session
+  // starts over: the phone app may have published it again where it was, which looking again does
+  // not tell.
   for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
-    (void)pbl_bt_gattc_service_rediscover(&s_forward_services[i]);
+    if (prv_forward_is_app_without_session(i)) {
+      prv_forward_start_over(i);
+    } else {
+      (void)pbl_bt_gattc_service_rediscover(&s_forward_services[i]);
+    }
   }
 
   // After those: what they find decides who makes room.
