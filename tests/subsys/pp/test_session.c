@@ -555,6 +555,14 @@ void test_session__remote_info_events(void) {
   pbl_pp_session_close(system);
 }
 
+void test_session__open_app_requests_version(void) {
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+
+  cl_assert_equal_i(s_version_request_count, 1);
+
+  pbl_pp_session_close(app);
+}
+
 static int s_job_free_count;
 
 static size_t prv_job_get_length(const struct pbl_pp_send_job *job) {

@@ -126,10 +126,7 @@ static struct pbl_pp_session *prv_open(const struct pbl_pp_transport *transport,
   pbl_pp__unlock();
 
   prv_log_event(session, true);
-  // App sessions cannot reach the version endpoint: the response would be dropped.
-  if (!prv_is_app(session)) {
-    pbl_pp__version_request(session);
-  }
+  pbl_pp__version_request(session);
   prv_notify(session, PBL_PP_SESSION_OPENED);
 
   return session;
