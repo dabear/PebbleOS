@@ -101,26 +101,66 @@ static void prv_phone_sends_reversed_reset_request(void) {
   ppogatt_reversed_handle_data(CONN_HANDLE, (const uint8_t *)&reset_request, sizeof(reset_request));
 }
 
-static void prv_phone_sends_reversed_reset_complete(void) {
-  uint8_t reset_complete[sizeof(PPoGATTPacket) + sizeof(PPoGATTResetCompleteClientIDPayload)] = {};
+#define RESET_COMPLETE_SIZE (sizeof(PPoGATTPacket) + sizeof(PPoGATTResetCompleteClientIDPayload))
+
+static void prv_build_reset_complete(uint8_t reset_complete[RESET_COMPLETE_SIZE]) {
   PPoGATTPacket *packet = (PPoGATTPacket *)reset_complete;
+  memset(reset_complete, 0, RESET_COMPLETE_SIZE);
   packet->type = PPoGATTPacketTypeResetComplete;
   *(PPoGATTResetCompleteClientIDPayload *)packet->payload = (PPoGATTResetCompleteClientIDPayload){
     .ppogatt_max_rx_window = 25,
     .ppogatt_max_tx_window = 25
   };
+}
+
+static void prv_phone_sends_reversed_reset_complete(void) {
+  uint8_t reset_complete[RESET_COMPLETE_SIZE];
+  prv_build_reset_complete(reset_complete);
   ppogatt_reversed_handle_data(CONN_HANDLE, reset_complete, sizeof(reset_complete));
 }
 
+static const PPoGATTMeta s_meta_system = {
+  .ppogatt_min_version = 0,
+  .ppogatt_max_version = PPOGATT_VERSION,
+  .app_uuid = (const Uuid)UUID_SYSTEM,
+  .pp_session_type = PPoGATTSessionType_System,
+};
+
+static const PPoGATTMeta s_meta_app = {
+  .ppogatt_min_version = 0,
+  .ppogatt_max_version = PPOGATT_VERSION,
+  .app_uuid = UuidMake(0xA4, 0x83, 0x2A, 0x0E, 0x74, 0x54, 0x45, 0x32, 0xB2, 0xA2, 0x4E, 0x6F, 0x8F,
+                       0x7B, 0x68, 0x6F),
+  .pp_session_type = PPoGATTSessionType_System,
+};
+
+static void prv_phone_answers_meta(uint8_t instance, const PPoGATTMeta *meta) {
+  pbl_pp_gatt_handle_read_or_notification(instance, PBL_PP_GATT_CHARACTERISTIC_META,
+                                          (const uint8_t *)meta, sizeof(*meta), 0);
+}
+
 static void prv_phone_answers_system_meta(void) {
-  const PPoGATTMeta meta = {
-    .ppogatt_min_version = 0,
-    .ppogatt_max_version = PPOGATT_VERSION,
-    .app_uuid = (const Uuid)UUID_SYSTEM,
-    .pp_session_type = PPoGATTSessionType_System,
-  };
-  pbl_pp_gatt_handle_read_or_notification(0, PBL_PP_GATT_CHARACTERISTIC_META,
-                                          (const uint8_t *)&meta, sizeof(meta), 0);
+  prv_phone_answers_meta(0, &s_meta_system);
+}
+
+//! Takes a forward service from its discovery to an open session.
+static void prv_open_forward(uint8_t instance, const PPoGATTMeta *meta) {
+  uint8_t reset_complete[RESET_COMPLETE_SIZE];
+  const int open_count = fake_comm_session_open_call_count();
+
+  pbl_pp_gatt_handle_service_discovered(instance);
+  prv_phone_answers_meta(instance, meta);
+  pbl_pp_gatt_handle_subscribe(instance, true, 0);
+  prv_build_reset_complete(reset_complete);
+  pbl_pp_gatt_handle_read_or_notification(instance, PBL_PP_GATT_CHARACTERISTIC_DATA, reset_complete,
+                                          sizeof(reset_complete), 0);
+  cl_assert_equal_i(fake_comm_session_open_call_count(), open_count + 1);
+}
+
+static void prv_reversed_active(void) {
+  ppogatt_reversed_handle_subscribed(CONN_HANDLE);
+  prv_phone_sends_reversed_reset_request();
+  cl_assert_equal_i(ppogatt_client_count(), 1);
 }
 
 // Tests
@@ -211,4 +251,54 @@ void test_ppogatt_reversed__invalidate_all_keeps_open_reversed_session(void) {
   prv_phone_answers_system_meta();
   cl_assert_equal_i(ppogatt_client_count(), 1);
   cl_assert_equal_i(fake_comm_session_close_call_count(), 0);
+}
+
+// Phone apps host their services next to the reversed session of the system app.
+void test_ppogatt_reversed__app_service_accepted_while_reversed_active(void) {
+  prv_reversed_active();
+
+  prv_open_forward(1, &s_meta_app);
+
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+  cl_assert(pbl_pp_session_get_app_for(&s_meta_app.app_uuid) != nullptr);
+}
+
+void test_ppogatt_reversed__system_service_dropped_while_reversed_active(void) {
+  PPoGATTMeta meta_hybrid = s_meta_system;
+  meta_hybrid.pp_session_type = PPoGATTSessionType_Hybrid;
+
+  prv_reversed_active();
+
+  pbl_pp_gatt_handle_service_discovered(0);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+  prv_phone_answers_meta(0, &s_meta_system);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+
+  pbl_pp_gatt_handle_service_discovered(0);
+  prv_phone_answers_meta(0, &meta_hybrid);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+}
+
+void test_ppogatt_reversed__take_over_keeps_app_clients_and_their_sessions(void) {
+  ppogatt_reversed_handle_subscribed(CONN_HANDLE);
+  prv_open_forward(0, &s_meta_system);
+  prv_open_forward(1, &s_meta_app);
+  // A service whose meta is still being read.
+  pbl_pp_gatt_handle_service_discovered(2);
+  cl_assert_equal_i(ppogatt_client_count(), 4);
+  struct pbl_pp_session *app = pbl_pp_session_get_app_for(&s_meta_app.app_uuid);
+
+  prv_phone_sends_reversed_reset_request();
+
+  // The system client and its session are gone, the client of the app and its session are left.
+  cl_assert_equal_i(ppogatt_client_count(), 3);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), 1);
+  cl_assert_equal_p(pbl_pp_session_get_system(), nullptr);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), app);
+
+  // The pending one yields once it proves to be a system service.
+  prv_phone_answers_meta(2, &s_meta_system);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), app);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), 1);
 }
