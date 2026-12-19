@@ -234,7 +234,9 @@ stateDiagram-v2
   watch resets the session.
 - After 5 resets in a row it disconnects the phone. After 2 such disconnects
   in a row it stops resetting and waits for the phone to reset, so a broken
-  phone app cannot make the watch reconnect forever.
+  phone app cannot make the watch reconnect forever. An app service never costs
+  the link: after 5 resets in a row it stalls right away, until the phone app
+  resets, its service moves or goes away, or the phone disconnects.
 - When the BLE stack has no buffers left, the watch tries the write again
   20 ms later, doubling the delay each time up to 200 ms.
 
