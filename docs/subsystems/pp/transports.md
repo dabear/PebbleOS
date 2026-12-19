@@ -76,18 +76,20 @@ See the locking rules in {doc}`index`.
 ### Adding a transport
 
 A new transport, for instance over TCP/IP, implements the callbacks above
-and calls the session API; nothing else changes. Who may open a session is
-the only access control: a session reaches every endpoint, including
-firmware updates and the factory registry. A transport whose link
-anyone can reach, such as a network socket, must authenticate the Pebble
-mobile app before it opens a session.
+and calls the session API; nothing else changes. Who may open a system or
+hybrid session is the only access control: such a session reaches every
+endpoint, including firmware updates and the factory registry. A transport
+whose link anyone can reach, such as a network socket, must authenticate the
+Pebble mobile app before it opens one. App sessions only reach the endpoints
+that accept them.
 
 ## GATT (PPoGATT)
 
 PPoGATT carries the Pebble protocol over BLE GATT, with ordering,
 acknowledgments and retransmission on top of unacknowledged GATT writes and
-notifications. A PPoGATT service is one session, and only the Pebble mobile
-app may host one: services of other apps are refused.
+notifications. A PPoGATT service is one session. The Pebble mobile app hosts
+one for the system session; other phone apps may host one per watch app they
+talk to, each an app session bound to that watch app's UUID.
 
 It has two roles:
 
@@ -115,12 +117,19 @@ The meta characteristic holds:
 |---|---|---|
 | 0 | 1 | Minimum PPoGATT version |
 | 1 | 1 | Maximum PPoGATT version |
-| 2 | 16 | App UUID: the system UUID, that of the Pebble mobile app |
-| 18 | 1 | Session type: 0 system, 1 hybrid |
+| 2 | 16 | App UUID: the system UUID for the Pebble mobile app, else the watch app's |
+| 18 | 1 | Session type, for the system UUID: 0 system, 1 hybrid |
 
 The watch speaks version 1 only, and ignores servers whose versions do not
-include it, whose meta is shorter or whose UUID is not the system UUID. The session is hybrid if the session type says so, and a system
-session otherwise.
+include it, whose meta is shorter or whose UUID is invalid. A server with the
+system UUID opens a hybrid session if the session type says so, and a system
+session otherwise. A server with any other UUID opens an app session bound to
+it, whatever its session type (0 or 1).
+
+The watch looks for up to 8 services. A new system server replaces the
+previous one, and a new server of an app replaces that app's previous one, as
+iOS keeps the service of an app that crashed for a while; servers of
+different apps and the system server coexist.
 
 ### Packets
 

@@ -76,23 +76,28 @@ flowchart TB
 
 ## Sessions
 
-A session is a Pebble protocol connection with the Pebble mobile app over one
+A session is a Pebble protocol connection with a phone app over one
 transport. It has a destination:
 
-| Destination | Traffic |
-|---|---|
-| System | The system's only |
-| Hybrid | The system's and that of PebbleKit apps, which the mobile app relays |
+| Destination | Peer | Traffic |
+|---|---|---|
+| System | The Pebble mobile app | The system's only |
+| Hybrid | The Pebble mobile app | The system's and that of PebbleKit apps, which the mobile app relays |
+| App | A third party phone app | AppMessage with the one watch app whose UUID the session is bound to |
 
-`pbl_pp_session_get_system()` returns the session. When more than one
-is open, for example the console next to PPoGATT during development, the one
-on the transport with the highest priority wins. `pbl_pp_session_get_app()`
-returns the session that carries PebbleKit traffic, a hybrid one. The
-`app_session` service applies this to the running app, and gives PebbleKit
-JS apps the system session.
+`pbl_pp_session_get_system()` returns the system or hybrid session, never an
+app session. When more than one is open, for example the console next to
+PPoGATT during development, the one on the transport with the highest priority
+wins. `pbl_pp_session_get_app()` returns the session that carries PebbleKit
+traffic, a hybrid one, and `pbl_pp_session_get_app_for()` the app session
+bound to a UUID. The `app_session` service applies these to the running app:
+the app session bound to its UUID, or else the hybrid session. PebbleKit JS
+apps get the system session.
 
-Opening a session closes the existing one through its transport, unless
-either is on a *shared* transport like the console.
+Opening a system or hybrid session closes the existing one through its
+transport, unless either is on a *shared* transport like the console. App
+sessions are opened with `pbl_pp_session_open_app()`, never close another
+session and are never closed to make way for one.
 This keeps one Pebble mobile app connection at a time: when the app comes
 back over another link, or relaunches after a crash, the last session to open
 wins.
@@ -139,10 +144,12 @@ PBL_PP_SESSION_LISTENER_DEFINE(my_service, prv_session_cb, NULL);
 ```
 
 Data logging, analytics and the cache of the session's capabilities
-are listeners. Listeners run in the context of the transport,
+are listeners; they ignore app sessions, which `pbl_pp_session_is_app()`
+tells. Listeners run in the context of the transport,
 which may hold its own lock, so they must not block. Apps learn about
 sessions through `PEBBLE_COMM_SESSION_EVENT`, which a listener of the firmware
-(`pebble/kernel/pp.c`) puts for every session that opens or closes.
+(`pebble/kernel/pp.c`) puts for every session that opens or closes, with
+`is_system` false for app sessions.
 
 ## Main thread
 
@@ -172,8 +179,15 @@ PBL_PP_ENDPOINT_DEFINE(PBL_PP_ENDPOINT_PING, prv_ping_handler);
 | `PBL_PP_ENDPOINT_DEFINE_MAIN()` | The same, on the main thread, for handlers whose events must stay ordered with `PEBBLE_COMM_SESSION_EVENT` |
 | `PBL_PP_ENDPOINT_DEFINE_RECEIVER()` | A receiver of the endpoint's own buffers the message, such as Put Bytes into its download buffer or AppMessage into the app's inbox |
 
-Messages for unknown endpoints are answered on the meta endpoint (see
-{ref}`pp-meta`).
+Endpoints only accept messages from system and hybrid sessions.
+`PBL_PP_ENDPOINT_DEFINE_APP_MAIN()` and `PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER()`
+also accept them from app sessions: only the remote version and AppMessage
+endpoints do. The AppMessage receiver only delivers a message from an app
+session to the app the session is bound to, and lets the system nack it
+otherwise.
+
+Messages for unknown endpoints, or from an app session to an endpoint that
+does not accept it, are answered on the meta endpoint (see {ref}`pp-meta`).
 
 An endpoint exists if the code defining it is built. Endpoints left out of
 recovery firmware are guarded with `CONFIG_RECOVERY_FW`, which keeps PRF to
@@ -192,8 +206,8 @@ sequenceDiagram
   participant H as Handler (SysWorkq or main thread)
   L->>T: bytes
   T->>S: pbl_pp_session_receive()
-  Note over S: collect the 4-byte header,<br/>look the endpoint up
-  alt unknown
+  Note over S: collect the 4-byte header,<br/>look the endpoint up,<br/>check app session access
+  alt unknown or disallowed
     S-->>S: meta error, skip the payload
   else accepted
     S->>R: prepare(length)

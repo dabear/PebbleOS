@@ -77,6 +77,7 @@ its payload:
 
 | Error | Value | Meaning |
 |---|---|---|
+| Disallowed | `0xdd` | The session is an app session and the endpoint does not accept them |
 | Unhandled | `0xdc` | No such endpoint in this firmware |
 | Corrupted | `0xd0` | A malformed message; the response is the error byte alone |
 
