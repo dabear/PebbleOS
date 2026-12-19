@@ -561,7 +561,7 @@ void dls_private_handle_disconnect(void *data) {
 
 static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_event event,
                            void *user_data) {
-  if (event == PBL_PP_SESSION_CLOSED) {
+  if (event == PBL_PP_SESSION_CLOSED && !pbl_pp_session_is_app(session)) {
     pbl_sys_work_call(dls_private_handle_disconnect, nullptr);
   }
 }
