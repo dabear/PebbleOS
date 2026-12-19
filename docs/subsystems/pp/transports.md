@@ -250,7 +250,9 @@ stateDiagram-v2
   as when it was first found, as the phone app may have published it again: 30 s
   after it stalled, then 60 s, then every 120 s, until a session opens, which
   brings the delay back to 30 s. This never costs the link, the system session
-  or the disconnect counter.
+  or the disconnect counter. When the phone's services change, every app
+  service without a session, stalled or not, starts over at once: a phone app
+  that published its service again where it was is otherwise not told apart.
 - When the BLE stack has no buffers left, the watch tries the write again
   20 ms later, doubling the delay each time up to 200 ms.
 
