@@ -387,7 +387,7 @@ void prv_notify_services_discovered(int num_services_to_register) {
   }
 }
 
-void test_ppogatt__finds_pebble_app_and_refuses_3rd_party_app(void) {
+void test_ppogatt__finds_pebble_app_and_3rd_party_app(void) {
   prv_notify_services_discovered(NUM_SERVICE_INSTANCES);
 
   // Assert GATT reads requests to Meta characteristics happened:
@@ -402,7 +402,8 @@ void test_ppogatt__finds_pebble_app_and_refuses_3rd_party_app(void) {
   prv_handle_read_or_notification(s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_META],
                                   (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
   cl_assert_equal_b(ppogatt_has_client(), true);
-  cl_assert_equal_i(ppogatt_client_count(), 1);
+  cl_assert_equal_i(ppogatt_get_destination(), PBL_PP_DESTINATION_SYSTEM);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
 }
 
 void test_ppogatt__handles_unknown_read_response(void) {
