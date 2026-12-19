@@ -63,6 +63,12 @@
 //! Each further retry doubles the delay, up to this
 #define PPOGATT_SEND_RETRY_MAX_DELAY_MS (200)
 
+//! Delay in seconds before an app client that stalled starts over by itself, from finding its
+//! service again (the phone app may have published it again)
+#define PPOGATT_STALL_RETRY_DELAY_SECS (30)
+//! Each further retry doubles the delay, up to this, until a session opens
+#define PPOGATT_STALL_RETRY_MAX_DELAY_SECS (120)
+
 typedef enum {
   //! Watch is the GATT client; phone hosts the PPoG service.
   PPoGATTRoleForward,

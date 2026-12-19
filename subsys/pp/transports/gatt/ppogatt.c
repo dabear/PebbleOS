@@ -56,7 +56,19 @@ static struct {
   uint16_t data_handle;
   //! Whether the service is not there, or could not be looked for.
   bool missing;
+  //! Whether its app client stalled, and no session opened on it since: it starts over now and
+  //! then, and its place may go to a new service. Under s_lock.
+  bool stalled;
+  //! Times it started over since, each waiting longer.
+  uint8_t stall_retries;
+  //! Tick count when it stalled, for reclaiming the one that did first.
+  uint64_t stalled_ticks;
+  //! The app it stalled for, for the log.
+  Uuid stalled_app_uuid;
 } s_forward_searches[FORWARD_SERVICES_MAX];
+
+//! Starts the stalled app client of each of s_forward_services over.
+static struct pbl_delayed_work s_forward_retry_works[FORWARD_SERVICES_MAX];
 
 //! The services of stalled app clients that were reclaimed, which are not looked for. Positions
 //! shift when the phone adds or removes a service: the handle tells whether it is still the one.
@@ -184,9 +196,6 @@ typedef struct PPoGATTClient {
 
   //! Tick count when this client was created, for measuring handshake duration
   uint64_t created_ticks;
-
-  //! Tick count when this client stalled, for reclaiming the one that did first
-  uint64_t stalled_ticks;
 } PPoGATTClient;
 
 // -------------------------------------------------------------------------------------------------
@@ -238,6 +247,7 @@ static void prv_forward_seen(uint16_t conn_handle, int status, const struct pbl_
                              void *arg);
 static void prv_forward_restart(void);
 static void prv_forward_stop(void);
+static void prv_forward_retry_fn(struct pbl_work *work);
 
 // -------------------------------------------------------------------------------------------------
 void pbl_pp_gatt_configure(const struct pbl_pp_gatt_config *config) {
@@ -525,15 +535,17 @@ static PPoGATTClient *prv_find_accepted_forward_client_same_app(const PPoGATTCli
                                     prv_forward_same_app_filter_callback, (void *)client);
 }
 
-//! The app client that stalled first, or null if none is stalled.
-static PPoGATTClient *prv_find_oldest_stalled_app_client(void) {
-  PPoGATTClient *oldest = nullptr;
-  for (PPoGATTClient *client = s_ppogatt_head; client;
-       client = (PPoGATTClient *)client->node.next) {
-    if (client->role == PPoGATTRoleForward && client->destination == PBL_PP_DESTINATION_APP &&
-        client->state == StateConnectedClosedAwaitingResetCompleteSelfInitiatedResetStalled &&
-        (!oldest || client->stalled_ticks <= oldest->stalled_ticks)) {
-      oldest = client;
+//! The service whose app client stalled first, or FORWARD_SERVICES_MAX if none is stalled. One
+//! that started over still is, until a session opens.
+static uint8_t prv_forward_oldest_stalled(void) {
+  pbl_mutex_assert_held(&s_lock, true);
+
+  uint8_t oldest = FORWARD_SERVICES_MAX;
+  for (uint8_t i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_searches[i].stalled &&
+        (oldest == FORWARD_SERVICES_MAX ||
+         s_forward_searches[i].stalled_ticks < s_forward_searches[oldest].stalled_ticks)) {
+      oldest = i;
     }
   }
   return oldest;
@@ -620,6 +632,38 @@ static void prv_enter_awaiting_reset_complete(PPoGATTClient *client, bool self_i
 
 // -------------------------------------------------------------------------------------------------
 
+static uint32_t prv_stall_retry_delay_secs(uint8_t retries) {
+  // The inner MIN only bounds the shift.
+  return PBL_MIN(PPOGATT_STALL_RETRY_DELAY_SECS << PBL_MIN(retries, 8),
+                 PPOGATT_STALL_RETRY_MAX_DELAY_SECS);
+}
+
+//! Lets the app client of a service start over later, as long as no session opens on it.
+static void prv_forward_stall(PPoGATTClient *client) {
+  pbl_mutex_assert_held(&s_lock, true);
+
+  const uint8_t instance = client->fwd.instance;
+  if (!s_forward_searches[instance].stalled) {
+    s_forward_searches[instance].stalled = true;
+    s_forward_searches[instance].stalled_ticks = pbl_uptime_ticks();
+  }
+  s_forward_searches[instance].stalled_app_uuid = client->app_uuid;
+
+  const uint32_t delay_secs =
+      prv_stall_retry_delay_secs(s_forward_searches[instance].stall_retries);
+  pbl_delayed_work_reschedule(&pbl_sys_workq_high, &s_forward_retry_works[instance],
+                              PBL_SEC(delay_secs));
+  PBL_LOG_WRN("App service not responding, stalled, starting over in %" PRIu32 " s", delay_secs);
+}
+
+static void prv_forward_clear_stall(uint8_t instance) {
+  pbl_mutex_assert_held(&s_lock, true);
+
+  s_forward_searches[instance].stalled = false;
+  s_forward_searches[instance].stall_retries = 0;
+  pbl_delayed_work_cancel(&s_forward_retry_works[instance]);
+}
+
 static void prv_start_reset(PPoGATTClient *client) {
   if (++client->resets_counter >= PPOGATT_RESET_COUNT_MAX) {
     if (client->disconnect_requested) {
@@ -628,12 +672,11 @@ static void prv_start_reset(PPoGATTClient *client) {
 
     if (client->destination == PBL_PP_DESTINATION_APP) {
       // The link and the disconnect counter are the system session's: only stall, until the
-      // phone app sends a reset request.
+      // phone app sends a reset request or the client starts over.
       client->state = StateConnectedClosedAwaitingResetCompleteSelfInitiatedResetStalled;
-      client->stalled_ticks = pbl_uptime_ticks();
       client->out.ack_timeout_state = AckTimeoutState_Inactive;
       prv_update_ack_timer();
-      PBL_LOG_WRN("App service not responding, stalled");
+      prv_forward_stall(client);
       return;
     }
 
@@ -691,6 +734,10 @@ static void prv_handle_reset_complete(PPoGATTClient *client, const PPoGATTPacket
   }
   if (client->destination != PBL_PP_DESTINATION_APP) {
     pbl_pp_gatt_reset_disconnect_counter();
+  }
+  if (client->role == PPoGATTRoleForward) {
+    // Should it stall again, it starts over after the shortest delay.
+    prv_forward_clear_stall(client->fwd.instance);
   }
   client->resets_counter = 0;
 
@@ -1035,8 +1082,10 @@ handle_retriable_error:
   }
   PBL_LOG_ERR("PPoGATT meta read failed after %u retries", PPOGATT_META_READ_RETRY_COUNT_MAX);
 
-  // Cached handle may be stale; try once with fresh discovery.
-  if (!s_rediscovery_requested_this_connection) {
+  // Cached handle may be stale; try once with fresh discovery. Not for the service of an app
+  // client that stalled: that costs the system session, and it starts over by itself.
+  if (!s_rediscovery_requested_this_connection &&
+      !s_forward_searches[client->fwd.instance].stalled) {
     PBL_LOG_INFO("Triggering GATT rediscovery for fresh PPoGATT handles");
     s_rediscovery_requested_this_connection = true;
     prv_request_meta_rediscovery(client);
@@ -1393,7 +1442,7 @@ static void prv_forward_look_for_next(void) {
   }
 
   prv_lock();
-  const bool is_any_stalled = (prv_find_oldest_stalled_app_client() != nullptr);
+  const bool is_any_stalled = (prv_forward_oldest_stalled() != FORWARD_SERVICES_MAX);
   prv_unlock();
 
   if (is_any_stalled) {
@@ -1412,15 +1461,18 @@ static uint8_t prv_forward_reclaim_stalled(void) {
     }
 
     prv_lock();
-    PPoGATTClient *client = prv_find_oldest_stalled_app_client();
-    if (client) {
-      instance = client->fwd.instance;
+    instance = prv_forward_oldest_stalled();
+    if (instance != FORWARD_SERVICES_MAX) {
       s_forward_skipped[i].position = s_forward_services[instance].instance;
       s_forward_skipped[i].data_handle = s_forward_searches[instance].data_handle;
       PBL_LOG_WRN("Reclaiming PPoGATT service %u from a stalled app client",
                   s_forward_services[instance].instance);
-      // Not unsubscribed, as when a server is replaced: the service client is about to stop.
-      prv_delete_client(client, true /* is_disconnected */, DeleteReason_StalledReclaimed);
+      // None if it is starting over.
+      PPoGATTClient *client = prv_find_forward_client_with_instance(instance);
+      if (client) {
+        // Not unsubscribed, as when a server is replaced: the service client is about to stop.
+        prv_delete_client(client, true /* is_disconnected */, DeleteReason_StalledReclaimed);
+      }
     }
     prv_unlock();
     break;
@@ -1492,9 +1544,52 @@ static void prv_forward_handle_seen(uint8_t position, uint16_t data_handle, int 
   s_forward_searches[instance].generation++;
   s_forward_searches[instance].data_handle = 0;
   s_forward_searches[instance].missing = false;
+  prv_lock();
+  prv_forward_clear_stall(instance);
+  prv_unlock();
   pbl_bt_gattc_service_stop(&s_forward_services[instance]);
   s_forward_services[instance].instance = position;
   prv_forward_discover(instance);
+}
+
+//! Drops the client of a service and looks for the service again, as when it was first found.
+static void prv_forward_start_over(uint8_t instance) {
+  prv_forward_invalidate(instance);
+  s_forward_searches[instance].generation++;
+  pbl_bt_gattc_service_stop(&s_forward_services[instance]);
+  prv_forward_discover(instance);
+}
+
+static void prv_forward_retry_main_cb(void *data) {
+  const uint8_t instance = (uintptr_t)data;
+
+  prv_lock();
+  const bool is_stalled = s_forward_searches[instance].stalled;
+  if (is_stalled) {
+    const Uuid *app_uuid = &s_forward_searches[instance].stalled_app_uuid;
+    if (s_forward_searches[instance].stall_retries < UINT8_MAX) {
+      s_forward_searches[instance].stall_retries++;
+    }
+    PBL_LOG_INFO("App service %02x%02x%02x%02x stalled, starting over (retry %u)", app_uuid->byte0,
+                 app_uuid->byte1, app_uuid->byte2, app_uuid->byte3,
+                 s_forward_searches[instance].stall_retries);
+    // Again, should it not get as far as stalling.
+    pbl_delayed_work_reschedule(
+        &pbl_sys_workq_high, &s_forward_retry_works[instance],
+        PBL_SEC(prv_stall_retry_delay_secs(s_forward_searches[instance].stall_retries)));
+  }
+  prv_unlock();
+
+  if (is_stalled) {
+    prv_forward_start_over(instance);
+  }
+}
+
+//! Never block on the lock from the work queue; bounce to the main thread, which looks for the
+//! services.
+static void prv_forward_retry_fn(struct pbl_work *work) {
+  const struct pbl_delayed_work *dwork = PBL_CONTAINER_OF(work, struct pbl_delayed_work, work);
+  pbl_pp_main_call(prv_forward_retry_main_cb, (void *)(uintptr_t)(dwork - s_forward_retry_works));
 }
 
 static void prv_forward_event_main_cb(void *data) {
@@ -1522,6 +1617,10 @@ static void prv_forward_event_main_cb(void *data) {
         prv_forward_look_for_next();
       } else if (event->status == -ENOENT || event->status == -ENOTCONN) {
         PBL_LOG_DBG("PPoGATT service %u not there (%d)", event->instance, event->status);
+        // Nothing to start over: looked for again when the services change.
+        prv_lock();
+        prv_forward_clear_stall(event->instance);
+        prv_unlock();
       } else {
         PBL_LOG_WRN("Looking for PPoGATT service %u failed (%d)", event->instance, event->status);
       }
@@ -1625,6 +1724,7 @@ static void prv_forward_init(void) {
       .instance = i,
       .chrs = s_forward_chrs[i],
     };
+    pbl_delayed_work_init(&s_forward_retry_works[i], prv_forward_retry_fn);
   }
 }
 
@@ -1647,6 +1747,9 @@ static void prv_forward_stop(void) {
     s_forward_searches[i].data_handle = 0;
     s_forward_searches[i].missing = false;
     s_forward_skipped[i].data_handle = 0;
+    prv_lock();
+    prv_forward_clear_stall(i);
+    prv_unlock();
   }
 }
 

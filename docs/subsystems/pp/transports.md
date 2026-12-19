@@ -134,7 +134,8 @@ iOS keeps the service of an app that crashed for a while; servers of
 different apps and the system server coexist.
 
 When the phone adds a service beyond those 8, it takes the place of the app
-service that stalled first (see Recovery below), which the watch then skips
+service that stalled first (see Recovery below) and has not opened a session
+since, which the watch then skips
 until it moves or the phone connects again. It never takes the place of the
 system service or of an app service that answers: with none stalled, the new
 service is not used.
@@ -245,6 +246,11 @@ stateDiagram-v2
   the link: after 5 resets in a row it stalls right away, until the phone app
   resets, its service moves or goes away, its place goes to a new service, or the
   phone disconnects.
+- A stalled app service starts over by itself, from finding the service again
+  as when it was first found, as the phone app may have published it again: 30 s
+  after it stalled, then 60 s, then every 120 s, until a session opens, which
+  brings the delay back to 30 s. This never costs the link, the system session
+  or the disconnect counter.
 - When the BLE stack has no buffers left, the watch tries the write again
   20 ms later, doubling the delay each time up to 200 ms.
 
