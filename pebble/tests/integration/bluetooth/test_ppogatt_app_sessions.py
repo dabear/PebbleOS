@@ -104,6 +104,9 @@ INSTALL_S = 120.0
 # The firmware gives an app service five uncompleted resets (each after two
 # acks time out, ~6 s apart) before stalling it.
 STALL_S = 90.0
+#: A stalled app client starts over by itself after 30, 60, then every 120 s,
+#: and at once when the phone's services change.
+REOPEN_S = 180.0
 
 
 # --- The phone's app services -------------------------------------------------
@@ -504,6 +507,37 @@ class AppPhone:
             await self.link._service_changed(start, end)
 
         self.link._run(remove(), timeout)
+
+    def republish(self, service, timeout=10.0):
+        """Remove an app service and add a new one for the same app, as a
+        phone app does when its process restarts, and tell the watch through
+        one Service Changed. The new service takes the same handles, so only
+        the indication tells the watch that anything changed."""
+        box = []
+
+        async def replace():
+            server = self.link._device.gatt_server
+            start, end = service.service.handle, service.service.end_group_handle
+            service._ticker.cancel()
+            server.services.remove(service.service)
+            server.attributes = [
+                a for a in server.attributes if not start <= a.handle <= end
+            ]
+            server.attributes_by_handle.clear()
+            self.services.remove(service)
+            again = AppService(self.link, service.app_uuid, self.versions)
+            again.publish()
+            self.services.append(again)
+            box.append(again)
+            await self.link._service_changed(start, end)
+
+        self.link._run(replace(), timeout)
+        again = box[0]
+        assert (again.service.handle, again.service.end_group_handle) == (
+            service.service.handle,
+            service.service.end_group_handle,
+        )
+        return again
 
     @property
     def pebble(self):
@@ -975,6 +1009,28 @@ def test_misbehaving_app_service_stalls_system_unaffected(dut, phones):
     assert _opened_count(dut, since) == 2
     _pong(phone, 1)
     dut.wait_for_log(r"App service not responding, stalled", STALL_S, since)
+    assert phone.link.is_connected
+    _system_ok(dut, phone, since)
+    _pong(phone, 2)
+
+
+@restored_behaviour
+def test_stalled_app_service_republished_opens_again(dut, phones):
+    """The incident: a phone app stops answering until the watch's client
+    for its service stalls, then its process restarts and publishes the
+    service again at the same handles. A session opens on the new service
+    within 3 minutes, and the link and the system session stay up."""
+    since = dut.logs.mark()
+    phone = AppPhone(phones, [STRANGER_UUID], service=SilentService).connect()
+    silent = phone.services[0]
+    assert silent.wait_open()
+    _pong(phone, 1)
+    dut.wait_for_log(r"App service not responding, stalled", STALL_S, since)
+    app = phone.republish(silent)
+    assert app.wait_open(REOPEN_S)
+    # The app is not installed, so the system nacks for it: the session
+    # carries data both ways.
+    assert app.push(1, STRANGER_UUID, [(DATA_KEY, "[]")]) == NACK
     assert phone.link.is_connected
     _system_ok(dut, phone, since)
     _pong(phone, 2)
