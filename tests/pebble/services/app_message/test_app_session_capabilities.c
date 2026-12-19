@@ -3,6 +3,7 @@
 
 #include <errno.h>
 
+#include <pbl/kernel/section.h>
 #include <pbl/pp/session.h>
 #include <pbl/settings/settings.h>
 
@@ -42,6 +43,7 @@ FAKE_VALUE_FUNC(int, pbl_settings_rewrite, struct pbl_settings_file *, pbl_setti
 
 #define FAKES(FAKE)             \
   FAKE(app_session_get_current) \
+  FAKE(pbl_pp_session_is_app)   \
   FAKE(pbl_settings_open)       \
   FAKE(pbl_settings_close)      \
   FAKE(pbl_settings_get)        \
@@ -150,4 +152,34 @@ void test_app_session_capabilities__cache_file_and_connected_same_value(void) {
 
   cl_assert_equal_i(pbl_settings_get_fake.call_count, 1);
   cl_assert_equal_i(pbl_settings_close_fake.call_count, 1);
+}
+
+PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
+
+static void prv_notify_capabilities(struct pbl_pp_session *session) {
+  PBL_ITERABLE_SECTION_FOREACH(const struct pbl_pp_session_listener, pp_listeners, l) {
+    l->callback(session, PBL_PP_SESSION_CAPABILITIES, l->user_data);
+  }
+}
+
+void test_app_session_capabilities__system_capabilities_ignore_app_sessions(void) {
+  struct pbl_pp_capabilities capabilities;
+
+  pbl_settings_set_fake.custom_fake = nullptr;
+  pbl_pp_session_is_app_fake.return_val = true;
+  prv_notify_capabilities(s_fake_app_session);
+  app_session_get_system_capabilities(&capabilities);
+  cl_assert_equal_i(capabilities.flags, 0);
+  cl_assert_equal_i(pbl_settings_set_fake.call_count, 0);
+
+  pbl_pp_session_is_app_fake.return_val = false;
+  prv_notify_capabilities(s_fake_app_session);
+  app_session_get_system_capabilities(&capabilities);
+  cl_assert_equal_i(capabilities.flags, s_live_capabilities);
+  cl_assert_equal_i(pbl_settings_set_fake.call_count, 1);
+
+  // Back to none for the other tests.
+  prv_notify_capabilities(nullptr);
+  app_session_get_system_capabilities(&capabilities);
+  cl_assert_equal_i(capabilities.flags, 0);
 }

@@ -43,8 +43,15 @@ static int s_system_events_open;
 static int s_system_events_closed;
 static int s_app_events_open;
 static int s_app_events_closed;
+static int s_remote_info_events;
+static enum pbl_pp_remote_os s_remote_info_os;
 
 void event_put(PebbleEvent *event) {
+  if (event->type == PEBBLE_REMOTE_APP_INFO_EVENT) {
+    ++s_remote_info_events;
+    s_remote_info_os = event->bluetooth.app_info_event.os;
+    return;
+  }
   if (event->type != PEBBLE_COMM_SESSION_EVENT) {
     return;
   }
@@ -136,6 +143,8 @@ void test_session__initialize(void) {
   s_system_events_closed = 0;
   s_app_events_open = 0;
   s_app_events_closed = 0;
+  s_remote_info_events = 0;
+  s_remote_info_os = PBL_PP_REMOTE_OS_UNKNOWN;
   memset(s_listener_events, 0, sizeof(s_listener_events));
   s_listener_saw_open_session = false;
   s_send_next_count = 0;
@@ -513,6 +522,36 @@ void test_session__app_uuid(void) {
   cl_assert(!pbl_pp_session_is_app(app));
 
   pbl_pp_session_close(hybrid);
+  pbl_pp_session_close(system);
+}
+
+void test_session__app_session_events(void) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  cl_assert(app);
+  cl_assert_equal_i(s_system_events_open, 1);
+  cl_assert_equal_i(s_app_events_open, 1);
+
+  pbl_pp_session_close(app);
+  cl_assert_equal_i(s_system_events_closed, 0);
+  cl_assert_equal_i(s_app_events_closed, 1);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+
+  pbl_pp_session_close(system);
+}
+
+void test_session__remote_info_events(void) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+
+  pbl_pp__session_set_remote_os(app, PBL_PP_REMOTE_OS_IOS);
+  cl_assert_equal_i(s_remote_info_events, 0);
+
+  pbl_pp__session_set_remote_os(system, PBL_PP_REMOTE_OS_ANDROID);
+  cl_assert_equal_i(s_remote_info_events, 1);
+  cl_assert_equal_i(s_remote_info_os, PBL_PP_REMOTE_OS_ANDROID);
+
+  pbl_pp_session_close(app);
   pbl_pp_session_close(system);
 }
 
