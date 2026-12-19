@@ -20,3 +20,8 @@ pbl_clar_test(test_app_session_capabilities
   SOURCES
     pebble/services/app_session/capabilities.c
 )
+
+pbl_clar_test(test_app_session
+  SOURCES
+    pebble/services/app_session/app_session.c
+)
