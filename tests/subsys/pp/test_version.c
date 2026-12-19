@@ -159,3 +159,8 @@ void test_version__v2_response_has_no_capabilities(void) {
   cl_assert_equal_i(s_set_capabilities_count, 1);
   cl_assert_equal_i(s_capabilities, 0);
 }
+
+void test_version__app_sessions_allowed(void) {
+  cl_assert_equal_i(pbl_pp_endpoint_0x0011.id, PBL_PP_ENDPOINT_REMOTE_VERSION);
+  cl_assert(pbl_pp_endpoint_0x0011.app_access);
+}

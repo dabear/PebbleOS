@@ -68,6 +68,7 @@ static int s_prepare_count;
 static int s_finish_count;
 static int s_cleanup_count;
 static size_t s_prepare_length;
+static uint16_t s_prepare_endpoint_id;
 static uint8_t s_write_buffer[1024];
 static uint16_t s_write_length;
 static bool s_prepare_return_null;
@@ -76,6 +77,7 @@ static struct pbl_pp_receiver *prv_prepare(struct pbl_pp_session *session,
                                            const struct pbl_pp_endpoint *endpoint, size_t length) {
   ++s_prepare_count;
   s_prepare_length = length;
+  s_prepare_endpoint_id = endpoint->id;
   if (s_prepare_return_null) {
     return nullptr;
   }
@@ -105,6 +107,10 @@ static const struct pbl_pp_receiver_api s_test_receiver = {
 
 PBL_PP_ENDPOINT_DEFINE_RECEIVER(TEST_ENDPOINT_ID, s_test_receiver);
 
+#define APP_TEST_ENDPOINT_ID 0x0002
+
+PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER(APP_TEST_ENDPOINT_ID, s_test_receiver);
+
 // Kernel receiver, used by endpoints without a receiver of their own.
 static int s_kernel_prepare_count;
 static const struct pbl_pp_endpoint *s_kernel_prepare_endpoint;
@@ -131,10 +137,27 @@ static void prv_handler(struct pbl_pp_session *session, const uint8_t *data, siz
 
 PBL_PP_ENDPOINT_DEFINE(HANDLER_TEST_ENDPOINT_ID, prv_handler);
 
+#define APP_HANDLER_TEST_ENDPOINT_ID 0x0005
+
+PBL_PP_ENDPOINT_DEFINE_APP_MAIN(APP_HANDLER_TEST_ENDPOINT_ID, prv_handler);
+
 // Helpers
 ///////////////////////////////////////////////////////////
 
 static struct pbl_pp_session *s_session;
+
+static const Uuid s_app_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2,
+                                        0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x01);
+
+static void prv_reopen(enum pbl_pp_destination destination) {
+  pbl_pp_session_close(s_session);
+  if (destination == PBL_PP_DESTINATION_APP) {
+    s_session = pbl_pp_session_open_app(&s_transport, &s_app_uuid);
+  } else {
+    s_session = pbl_pp_session_open(&s_transport, destination);
+  }
+  cl_assert(s_session);
+}
 
 #define RECEIVE(...)                                                       \
   do {                                                                     \
@@ -153,6 +176,7 @@ void test_receive__initialize(void) {
   s_finish_count = 0;
   s_cleanup_count = 0;
   s_prepare_length = 0;
+  s_prepare_endpoint_id = 0;
   s_write_length = 0;
   s_prepare_return_null = false;
   s_meta_error_count = 0;
@@ -274,4 +298,70 @@ void test_receive__payload_in_pieces(void) {
   RECEIVE(TEST_ENDPOINT_ID & 0xff, 0x11);
   cl_assert_equal_i(s_prepare_count, 2);
   cl_assert_equal_i(s_finish_count, 2);
+}
+
+void test_receive__app_session_disallowed_endpoint(void) {
+  prv_reopen(PBL_PP_DESTINATION_APP);
+
+  // The payload is skipped, also across writes, and the next message goes through.
+  RECEIVE(0x00, 0x03, TEST_ENDPOINT_ID >> 8, TEST_ENDPOINT_ID & 0xff, 0x55);
+  cl_assert_equal_i(s_meta_error_count, 1);
+  assert_meta_error_sent(PBL_PP__META_DISALLOWED, TEST_ENDPOINT_ID);
+  RECEIVE(0x55, 0x55, 0x00, 0x01, APP_TEST_ENDPOINT_ID >> 8, APP_TEST_ENDPOINT_ID & 0xff, 0xaa);
+
+  cl_assert_equal_i(s_meta_error_count, 1);
+  cl_assert_equal_i(s_prepare_count, 1);
+  cl_assert_equal_i(s_prepare_endpoint_id, APP_TEST_ENDPOINT_ID);
+  cl_assert_equal_i(s_finish_count, 1);
+  cl_assert_equal_i(s_write_length, 1);
+  cl_assert_equal_i(s_write_buffer[0], 0xaa);
+}
+
+void test_receive__app_session_disallowed_handler_endpoint(void) {
+  prv_reopen(PBL_PP_DESTINATION_APP);
+
+  RECEIVE(0x00, 0x01, HANDLER_TEST_ENDPOINT_ID >> 8, HANDLER_TEST_ENDPOINT_ID & 0xff, 0x55);
+  cl_assert_equal_i(s_kernel_prepare_count, 0);
+  cl_assert_equal_i(s_meta_error_count, 1);
+  assert_meta_error_sent(PBL_PP__META_DISALLOWED, HANDLER_TEST_ENDPOINT_ID);
+}
+
+void test_receive__app_session_allowed_handler_endpoint(void) {
+  prv_reopen(PBL_PP_DESTINATION_APP);
+
+  RECEIVE(0x00, 0x01, APP_HANDLER_TEST_ENDPOINT_ID >> 8, APP_HANDLER_TEST_ENDPOINT_ID & 0xff, 0x55);
+  cl_assert_equal_i(s_meta_error_count, 0);
+  cl_assert_equal_i(s_kernel_prepare_count, 1);
+  cl_assert_equal_i(s_kernel_prepare_endpoint->id, APP_HANDLER_TEST_ENDPOINT_ID);
+  cl_assert_equal_i(s_kernel_prepare_endpoint->task, PBL_PP_HANDLER_MAIN);
+  cl_assert_equal_i(s_finish_count, 1);
+  cl_assert_equal_i(s_write_buffer[0], 0x55);
+}
+
+void test_receive__app_session_unhandled_endpoint(void) {
+  prv_reopen(PBL_PP_DESTINATION_APP);
+
+  RECEIVE(0x00, 0x01, NON_EXISTENT_ENDPOINT_ID >> 8, NON_EXISTENT_ENDPOINT_ID & 0xff, 0x55);
+  assert_meta_error_sent(PBL_PP__META_UNHANDLED, NON_EXISTENT_ENDPOINT_ID);
+}
+
+static void prv_assert_all_endpoints_reached(void) {
+  RECEIVE(0x00, 0x01, TEST_ENDPOINT_ID >> 8, TEST_ENDPOINT_ID & 0xff, 0xaa);
+  RECEIVE(0x00, 0x01, APP_TEST_ENDPOINT_ID >> 8, APP_TEST_ENDPOINT_ID & 0xff, 0xbb);
+  RECEIVE(0x00, 0x01, HANDLER_TEST_ENDPOINT_ID >> 8, HANDLER_TEST_ENDPOINT_ID & 0xff, 0xcc);
+
+  cl_assert_equal_i(s_meta_error_count, 0);
+  cl_assert_equal_i(s_prepare_count, 2);
+  cl_assert_equal_i(s_kernel_prepare_count, 1);
+  cl_assert_equal_i(s_finish_count, 3);
+  cl_assert_equal_i(s_write_length, 3);
+}
+
+void test_receive__system_session_reaches_all_endpoints(void) {
+  prv_assert_all_endpoints_reached();
+}
+
+void test_receive__hybrid_session_reaches_all_endpoints(void) {
+  prv_reopen(PBL_PP_DESTINATION_HYBRID);
+  prv_assert_all_endpoints_reached();
 }
