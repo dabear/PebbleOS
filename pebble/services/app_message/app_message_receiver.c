@@ -38,6 +38,9 @@ extern const struct pbl_pp_receiver_api g_app_message_receiver_implementation;
 typedef struct {
   bool is_writing_to_app_inbox;
 
+  //! Whether the session may reach the running app at all.
+  bool may_reach_app;
+
   struct pbl_pp_session *session;
 
   //! Used to keep track of how many header bytes are remaining to either forward to the default
@@ -92,7 +95,12 @@ static void prv_write(const uint8_t *data, size_t length) {
 static struct pbl_pp_receiver *prv_app_message_receiver_prepare(
     struct pbl_pp_session *session, const struct pbl_pp_endpoint *endpoint,
     size_t total_payload_size) {
-  if (total_payload_size > 500) {
+  // Messages that may not reach the app are left to the system receiver, which nacks pushes. They
+  // do not speed up the link.
+  const bool may_reach_app = prv_may_reach_running_app(session);
+  if (!may_reach_app) {
+    PBL_LOG_DBG("Session may not reach the running app");
+  } else if (total_payload_size > 500) {
     pbl_pp_session_set_responsiveness(session, &s_response_time_req, PBL_BT_RESPONSE_TIME_MIN,
                                       FAST_LINK_TIMEOUT_S);
   }
@@ -102,6 +110,7 @@ static struct pbl_pp_receiver *prv_app_message_receiver_prepare(
     return nullptr;
   }
   rcv->session = session;
+  rcv->may_reach_app = may_reach_app;
 
   const size_t header_bytes_remaining = PBL_MIN(MAX_HEADER_SIZE, total_payload_size);
   rcv->header_bytes_remaining = header_bytes_remaining;
@@ -119,11 +128,6 @@ static struct pbl_pp_receiver *prv_app_message_receiver_prepare(
   // - the watchapp does not have App Message context opened
   // - there is no more space in the buffer that the app had allocated for it,
   // - the inbox is already being written to (by another session) -- should be very rare
-  // Messages that may not reach the app are left to the system receiver, which nacks pushes.
-  const bool may_reach_app = prv_may_reach_running_app(session);
-  if (!may_reach_app) {
-    PBL_LOG_DBG("Session may not reach the running app");
-  }
   if (may_reach_app &&
       app_inbox_service_begin(AppInboxServiceTagAppMessageReceiver, total_size, session)) {
     rcv->is_writing_to_app_inbox = true;
@@ -146,8 +150,10 @@ static void prv_app_message_receiver_write(struct pbl_pp_receiver *receiver, con
                                            size_t length) {
   AppMessageReceiver *rcv = (AppMessageReceiver *)receiver;
 
-  pbl_pp_session_set_responsiveness(rcv->session, &s_response_time_req, PBL_BT_RESPONSE_TIME_MIN,
-                                    FAST_LINK_TIMEOUT_S);
+  if (rcv->may_reach_app) {
+    pbl_pp_session_set_responsiveness(rcv->session, &s_response_time_req, PBL_BT_RESPONSE_TIME_MIN,
+                                      FAST_LINK_TIMEOUT_S);
+  }
 
   if (rcv->header_bytes_remaining > 0) {
     const size_t header_bytes_to_write = PBL_MIN(rcv->header_bytes_remaining, length);
