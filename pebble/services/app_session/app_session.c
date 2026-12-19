@@ -19,7 +19,9 @@ struct pbl_pp_session *app_session_get_current(void) {
     return nullptr;
   }
 
-  return pbl_pp_session_get_app();
+  struct pbl_pp_session *session = pbl_pp_session_get_app_for(&md->uuid);
+
+  return (session != nullptr) ? session : pbl_pp_session_get_app();
 }
 
 void app_session_sanitize(struct pbl_pp_session **session) {
