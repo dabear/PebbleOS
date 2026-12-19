@@ -4,10 +4,13 @@
 
 #include "pp_private.h"
 
+#include <errno.h>
+
 #include <pbl/kernel/malloc.h>
 #include <pbl/pp/send.h>
 #include <pbl/pp/session.h>
 #include <pbl/pp/transport.h>
+#include <pbl/util/uuid.h>
 
 #include <clar.h>
 #include <kernel/event_loop.h>
@@ -378,6 +381,139 @@ void test_session__capabilities(void) {
   pbl_pp_session_set_capabilities(session, 0U);
   cl_assert_equal_i(s_listener_events[PBL_PP_SESSION_CAPABILITIES], 1);
   cl_assert_equal_i(pbl_pp_session_get_capabilities(session), 0U);
+}
+
+// App sessions
+///////////////////////////////////////////////////////////
+
+static const Uuid s_app_a = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2,
+                                     0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x01);
+static const Uuid s_app_b = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2,
+                                     0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x02);
+static const Uuid s_app_c = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2,
+                                     0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x03);
+
+void test_session__open_app_refuses_non_app_uuids(void) {
+  const Uuid invalid = UUID_INVALID;
+  const Uuid system = UUID_SYSTEM;
+
+  cl_assert_equal_p(pbl_pp_session_open_app(&s_gatt, &invalid), nullptr);
+  cl_assert_equal_p(pbl_pp_session_open_app(&s_gatt, &system), nullptr);
+  cl_assert_equal_i(s_listener_events[PBL_PP_SESSION_OPENED], 0);
+}
+
+void test_session__open_app_closes_nothing(void) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *a = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  struct pbl_pp_session *b = pbl_pp_session_open_app(&s_gatt, &s_app_b);
+
+  cl_assert(a);
+  cl_assert(b);
+  cl_assert_equal_i(s_close_count, 0);
+  cl_assert_equal_i(s_listener_events[PBL_PP_SESSION_OPENED], 3);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), a);
+
+  pbl_pp_session_close(b);
+  pbl_pp_session_close(a);
+  pbl_pp_session_close(system);
+}
+
+void test_session__open_system_keeps_app_session(void) {
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  struct pbl_pp_session *first = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+
+  cl_assert(first);
+  cl_assert_equal_i(s_close_count, 0);
+
+  // Only the system session is replaced.
+  struct pbl_pp_session *second = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_HYBRID);
+  cl_assert(second);
+  cl_assert_equal_i(s_close_count, 1);
+  cl_assert_equal_p(s_last_closed, first);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), app);
+
+  pbl_pp_session_close(second);
+  pbl_pp_session_close(app);
+}
+
+void test_session__get_system_skips_app_sessions(void) {
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+
+  cl_assert_equal_p(pbl_pp_session_get_system(), nullptr);
+  cl_assert_equal_p(pbl_pp_session_get_app(), nullptr);
+
+  // Even when on a transport of higher priority.
+  struct pbl_pp_session *qemu = pbl_pp_session_open(&s_qemu, PBL_PP_DESTINATION_HYBRID);
+  cl_assert_equal_p(pbl_pp_session_get_system(), qemu);
+  cl_assert_equal_p(pbl_pp_session_get_app(), qemu);
+
+  pbl_pp_session_close(qemu);
+  pbl_pp_session_close(app);
+}
+
+void test_session__get_app_for_matches_uuid_only(void) {
+  const Uuid invalid = UUID_INVALID;
+  const Uuid system = UUID_SYSTEM;
+  struct pbl_pp_session *hybrid = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_HYBRID);
+
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), nullptr);
+
+  struct pbl_pp_session *a = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  struct pbl_pp_session *b = pbl_pp_session_open_app(&s_console, &s_app_b);
+
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), a);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_b), b);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_c), nullptr);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&invalid), nullptr);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&system), nullptr);
+
+  pbl_pp_session_close(a);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), nullptr);
+
+  pbl_pp_session_close(b);
+  pbl_pp_session_close(hybrid);
+}
+
+void test_session__get_app_for_follows_priority(void) {
+  struct pbl_pp_session *qemu = pbl_pp_session_open_app(&s_qemu, &s_app_a);
+  struct pbl_pp_session *gatt = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), gatt);
+
+  pbl_pp_session_close(gatt);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_app_a), qemu);
+
+  pbl_pp_session_close(qemu);
+}
+
+void test_session__app_uuid(void) {
+  struct pbl_pp_session *system = pbl_pp_session_open(&s_gatt, PBL_PP_DESTINATION_SYSTEM);
+  struct pbl_pp_session *hybrid = pbl_pp_session_open(&s_console, PBL_PP_DESTINATION_HYBRID);
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  enum pbl_pp_destination destination;
+  Uuid uuid = UUID_INVALID;
+
+  cl_assert_equal_i(pbl_pp_session_get_app_uuid(app, &uuid), 0);
+  cl_assert(uuid_equal(&uuid, &s_app_a));
+  cl_assert(pbl_pp_session_is_app(app));
+  cl_assert_equal_i(pbl_pp_session_get_destination(app, &destination), 0);
+  cl_assert_equal_i(destination, PBL_PP_DESTINATION_APP);
+
+  uuid = UUID_INVALID;
+  cl_assert_equal_i(pbl_pp_session_get_app_uuid(system, &uuid), -EINVAL);
+  cl_assert_equal_i(pbl_pp_session_get_app_uuid(hybrid, &uuid), -EINVAL);
+  cl_assert(uuid_is_invalid(&uuid));
+  cl_assert(!pbl_pp_session_is_app(system));
+  cl_assert(!pbl_pp_session_is_app(hybrid));
+
+  pbl_pp_session_close(app);
+  cl_assert_equal_i(pbl_pp_session_get_app_uuid(app, &uuid), -ENOTCONN);
+  cl_assert(uuid_is_invalid(&uuid));
+  cl_assert(!pbl_pp_session_is_app(app));
+
+  pbl_pp_session_close(hybrid);
+  pbl_pp_session_close(system);
 }
 
 static int s_job_free_count;
