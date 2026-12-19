@@ -39,7 +39,10 @@ uint16_t ble_att_mtu(uint16_t conn_handle) {
   return s_mtu_size;
 }
 
+static int s_num_terminations;
+
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason) {
+  s_num_terminations++;
   return 0;
 }
 
@@ -70,6 +73,7 @@ void pbl_pp_main_call(void (*callback)(void *data), void *data) {
 extern struct pbl_pp_session *ppogatt_get_session(void);
 extern bool ppogatt_has_client(void);
 extern uint32_t ppogatt_client_count(void);
+extern uint8_t ppogatt_get_disconnect_counter(void);
 extern void ppogatt_trigger_rx_ack_send_timeout(void);
 extern enum pbl_pp_destination ppogatt_get_destination(void);
 extern const struct pbl_pp_transport *ppogatt_get_transport(void);
@@ -360,6 +364,7 @@ void test_ppogatt__initialize(void) {
   fake_comm_session_init();
   memset(s_started, 0, sizeof(s_started));
   s_num_rediscoveries = 0;
+  s_num_terminations = 0;
   pbl_pp_gatt_configure(&(const struct pbl_pp_gatt_config){.serial_number = SERIAL_NUMBER});
   pbl_pp_gatt_create();
 }
@@ -1459,4 +1464,87 @@ void test_ppogatt__service_of_same_app_replaces_only_the_older_one(void) {
   ppogatt_trigger_rx_ack_send_timeout();
   fake_gatt_client_op_assert_no_write();
   cl_assert_equal_i(fake_comm_session_close_call_count(), 1);
+}
+
+//! Sends a packet the phone never acknowledges, then lets every timeout and reset run out.
+static void prv_time_out_until_resets_run_out(struct pbl_pp_session *session,
+                                              pbl_bt_characteristic_t data) {
+  cl_assert(fake_comm_session_send_buffer_write_raw(session, s_short_data_fragment,
+                                                    sizeof(s_short_data_fragment)));
+  prv_send_next(session);
+  prv_assert_sent_data(data, 0, s_short_data_fragment, sizeof(s_short_data_fragment));
+
+  const int ticks =
+      (PPOGATT_TIMEOUT_COUNT_MAX + PPOGATT_RESET_COUNT_MAX + 1) * PPOGATT_TIMEOUT_TICKS;
+  for (int i = 0; i < ticks; ++i) {
+    fake_wallclock_work_advance(1, PPOGATT_TIMEOUT_TICK_INTERVAL_SECS);
+    fake_comm_session_process_send_next();
+  }
+  fake_gatt_client_op_clear_write_list();
+}
+
+static void prv_send_acknowledged(struct pbl_pp_session *session, pbl_bt_characteristic_t data,
+                                  uint8_t sn) {
+  cl_assert(fake_comm_session_send_buffer_write_raw(session, s_short_data_fragment,
+                                                    sizeof(s_short_data_fragment)));
+  prv_send_next(session);
+  prv_assert_sent_data(data, sn, s_short_data_fragment, sizeof(s_short_data_fragment));
+  prv_receive_ack(data, sn);
+}
+
+void test_ppogatt__unresponsive_app_service_keeps_the_link_and_system_session(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_open_service(0, &s_meta_system);
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  prv_open_service(1, &s_meta_app);
+  struct pbl_pp_session *app = prv_assert_app_session(&s_meta_app.app_uuid);
+  const pbl_bt_characteristic_t system_data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t app_data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+
+  // The system session got its version reply.
+  prv_send_acknowledged(system, system_data, 0);
+
+  // The version request, to the service of a phone app that was killed:
+  prv_time_out_until_resets_run_out(app, app_data);
+
+  cl_assert_equal_i(s_num_terminations, 0);
+  cl_assert_equal_i(ppogatt_get_disconnect_counter(), 0);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+  // The stalled client does not keep the ack timer running.
+  cl_assert_equal_i(prv_wallclock_work_count(), 0);
+
+  // The system client carries on where it was, with no reset.
+  prv_send_acknowledged(system, system_data, 1);
+  fake_gatt_client_op_assert_no_write();
+
+  // The phone app runs again and resets its service.
+  prv_receive_reset_request(app_data);
+  prv_assert_sent_reset_complete(app_data);
+  prv_receive_reset_complete(app_data);
+  prv_assert_app_session(&s_meta_app.app_uuid);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+}
+
+void test_ppogatt__app_service_reset_keeps_the_disconnect_counter(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_open_service(0, &s_meta_system);
+  prv_open_service(1, &s_meta_app);
+  const pbl_bt_characteristic_t app_data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  prv_send_acknowledged(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), app_data, 0);
+
+  prv_time_out_until_resets_run_out(pbl_pp_session_get_system(),
+                                    s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA]);
+  cl_assert_equal_i(s_num_terminations, 1);
+  cl_assert_equal_i(ppogatt_get_disconnect_counter(), 1);
+
+  // The app service completes a reset before the link is gone.
+  prv_receive_reset_request(app_data);
+  prv_assert_sent_reset_complete(app_data);
+  prv_receive_reset_complete(app_data);
+  prv_assert_app_session(&s_meta_app.app_uuid);
+  cl_assert_equal_i(ppogatt_get_disconnect_counter(), 1);
+
+  pbl_pp_gatt_reset_disconnect_counter();
 }
