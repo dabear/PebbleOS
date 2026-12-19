@@ -29,11 +29,14 @@ static void prv_put_session_event(bool is_open, bool is_system) {
 static void prv_put_session_events(struct pbl_pp_session *session, bool is_open) {
   enum pbl_pp_destination destination;
 
-  if (pbl_pp_session_get_destination(session, &destination) != 0) {
+  // An app session is one phone app talking to its watch app, not the connection of the phone or
+  // of PebbleKit apps: its events would change the connection state of every app.
+  if (pbl_pp_session_get_destination(session, &destination) != 0 ||
+      destination == PBL_PP_DESTINATION_APP) {
     return;
   }
 
-  prv_put_session_event(is_open, destination != PBL_PP_DESTINATION_APP);
+  prv_put_session_event(is_open, true);
   if (destination == PBL_PP_DESTINATION_HYBRID) {
     prv_put_session_event(is_open, false);
   }
