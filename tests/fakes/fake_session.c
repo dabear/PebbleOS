@@ -85,15 +85,23 @@ bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
   return prv_is_open(session) && session->destination == PBL_PP_DESTINATION_APP;
 }
 
-static bool prv_find_app_filter(ListNode *found_node, void *data) {
-  const struct pbl_pp_session *session = (const struct pbl_pp_session *)found_node;
-  return session->destination == PBL_PP_DESTINATION_APP &&
-         uuid_equal(&session->app_uuid, (const Uuid *)data);
-}
-
+//! As the real one, the app session of the highest priority transport.
 struct pbl_pp_session *pbl_pp_session_get_app_for(const Uuid *app_uuid) {
-  return (struct pbl_pp_session *)list_find((ListNode *)s_session_head, prv_find_app_filter,
-                                            (void *)app_uuid);
+  struct pbl_pp_session *best = nullptr;
+
+  if (uuid_is_invalid(app_uuid)) {
+    return nullptr;
+  }
+  for (struct pbl_pp_session *s = s_session_head; s != nullptr;
+       s = (struct pbl_pp_session *)s->node.next) {
+    if (s->destination != PBL_PP_DESTINATION_APP || !uuid_equal(&s->app_uuid, app_uuid)) {
+      continue;
+    }
+    if (best == nullptr || s->transport->priority > best->transport->priority) {
+      best = s;
+    }
+  }
+  return best;
 }
 
 const struct pbl_pp_transport *pbl_pp_session_get_transport(const struct pbl_pp_session *session) {

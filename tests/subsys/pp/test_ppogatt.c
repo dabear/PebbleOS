@@ -1594,6 +1594,38 @@ void test_ppogatt__app_services_at_every_instance_coexist_with_system_client(voi
   fake_gatt_client_op_assert_no_write();
 }
 
+static void prv_noop_send_next(struct pbl_pp_session *session) {
+}
+
+void test_ppogatt__app_session_of_higher_priority_transport_serves_the_app(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  static const struct pbl_pp_transport s_higher = {
+    .name = "higher",
+    .priority = 1,
+    .shared = true,
+    .send_next = prv_noop_send_next,
+  };
+  cl_assert(ppogatt_get_app_transport()->priority < s_higher.priority);
+
+  // Whichever opens first.
+  for (int higher_first = 0; higher_first < 2; higher_first++) {
+    struct pbl_pp_session *higher = nullptr;
+    if (higher_first) {
+      higher = pbl_pp_session_open_app(&s_higher, &s_meta_app.app_uuid);
+    }
+    prv_open_service(0, &s_meta_app);
+    if (!higher_first) {
+      higher = pbl_pp_session_open_app(&s_higher, &s_meta_app.app_uuid);
+    }
+
+    cl_assert_equal_p(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), higher);
+
+    pbl_pp_session_close(higher);
+    prv_assert_app_session(&s_meta_app.app_uuid);
+    pbl_pp_gatt_invalidate_all_references();
+  }
+}
+
 void test_ppogatt__service_of_same_app_at_last_instance_replaces_the_older_one(void) {
   SKIP_IF_SYSTEM_ONLY();
   prv_open_service(0, &s_meta_system);
