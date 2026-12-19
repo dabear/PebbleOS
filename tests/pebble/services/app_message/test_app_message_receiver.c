@@ -12,6 +12,7 @@
 #include <clar.h>
 #include <fff.h>
 #include <kernel/events.h>
+#include <pebble/services/app_session.h>
 #include <process_management/app_install_types.h>
 
 extern const struct pbl_pp_receiver_api g_app_message_receiver_implementation;
@@ -55,24 +56,68 @@ const PebbleProcessMd *app_manager_get_current_app_md(void) {
   return s_current_app_md;
 }
 
-// -EINVAL: not an app session.
-static int s_get_app_uuid_rc;
-static Uuid s_bound_app_uuid;
-int pbl_pp_session_get_app_uuid(const struct pbl_pp_session *session, Uuid *app_uuid) {
-  if (s_get_app_uuid_rc == 0) {
-    *app_uuid = s_bound_app_uuid;
+enum fake_session {
+  FAKE_SESSION_SYSTEM,
+  FAKE_SESSION_HYBRID,
+  FAKE_SESSION_APP,
+  FAKE_SESSION_COUNT,
+};
+
+static struct {
+  bool open;
+  Uuid app_uuid;
+} s_fake_sessions[FAKE_SESSION_COUNT];
+
+#define SESSION(_fake) ((struct pbl_pp_session *)&s_fake_sessions[_fake])
+
+static bool prv_is_open(enum fake_session fake) {
+  return s_fake_sessions[fake].open;
+}
+
+int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
+                                   enum pbl_pp_destination *destination) {
+  static const enum pbl_pp_destination destinations[] = {
+    [FAKE_SESSION_SYSTEM] = PBL_PP_DESTINATION_SYSTEM,
+    [FAKE_SESSION_HYBRID] = PBL_PP_DESTINATION_HYBRID,
+    [FAKE_SESSION_APP] = PBL_PP_DESTINATION_APP,
+  };
+
+  for (int i = 0; i < FAKE_SESSION_COUNT; ++i) {
+    if (session == SESSION(i) && prv_is_open(i)) {
+      *destination = destinations[i];
+      return 0;
+    }
   }
-  return s_get_app_uuid_rc;
+  return -ENOTCONN;
+}
+
+struct pbl_pp_session *pbl_pp_session_get_system(void) {
+  if (prv_is_open(FAKE_SESSION_SYSTEM)) {
+    return SESSION(FAKE_SESSION_SYSTEM);
+  }
+  return prv_is_open(FAKE_SESSION_HYBRID) ? SESSION(FAKE_SESSION_HYBRID) : nullptr;
+}
+
+struct pbl_pp_session *pbl_pp_session_get_app(void) {
+  return prv_is_open(FAKE_SESSION_HYBRID) ? SESSION(FAKE_SESSION_HYBRID) : nullptr;
+}
+
+struct pbl_pp_session *pbl_pp_session_get_app_for(const Uuid *app_uuid) {
+  const bool bound = prv_is_open(FAKE_SESSION_APP) &&
+                     uuid_equal(&s_fake_sessions[FAKE_SESSION_APP].app_uuid, app_uuid);
+  return bound ? SESSION(FAKE_SESSION_APP) : nullptr;
 }
 
 static uint8_t s_app_message_pp_buffer[BUFFER_SIZE];
 static size_t s_app_message_pp_received_length;
+static struct pbl_pp_session *s_app_message_pp_received_session;
 
 void app_message_app_protocol_msg_callback(struct pbl_pp_session *session, const uint8_t *data,
                                            size_t length, AppInboxConsumerInfo *consumer_info) {
   cl_assert(length <= BUFFER_SIZE);
   memcpy(s_app_message_pp_buffer, data, length);
   s_app_message_pp_received_length = length;
+  s_app_message_pp_received_session = session;
 }
 
 static void prv_protocol_msg_callback(struct pbl_pp_session *session, const uint8_t *data,
@@ -152,27 +197,51 @@ void test_alt_dropped_handler(uint32_t num_dropped_messages) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Tests
 
-static struct pbl_pp_session *s_session = (struct pbl_pp_session *)0xaabbccdd;
+static const PebbleProcessMd s_app_a_md = {
+  .uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2, 0x4e, 0x6f, 0x8f,
+                   0x3b, 0x2c, 0x01),
+};
 
-void test_app_message_receiver__initialize(void) {
-  s_kernel_receiver_available = true;
-  s_kernel_receiver = (struct pbl_pp_receiver *)0xffaaffaa;
+static const PebbleProcessMd s_js_app_a_md = {
+  .uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2, 0x4e, 0x6f, 0x8f,
+                   0x3b, 0x2c, 0x01),
+  .allow_js = true,
+};
+
+static const Uuid s_app_b_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2,
+                                          0xa2, 0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x02);
+
+//! Session the tests receive on.
+static struct pbl_pp_session *s_session;
+
+static void prv_reset_receivers(void) {
   s_kernel_receiver_is_receiving = false;
   s_kernel_receiver_finish_called = false;
   s_kernel_receiver_cleanup_called = false;
   s_kernel_receiver_buffer_idx = 0;
   memset(s_kernel_receiver_buffer, 0, sizeof(s_kernel_receiver_buffer));
   s_app_message_pp_received_length = 0;
+  s_app_message_pp_received_session = nullptr;
   memset(s_app_message_pp_buffer, 0, sizeof(s_app_message_pp_buffer));
+  RESET_FAKE(app_install_mark_prioritized);
+}
+
+void test_app_message_receiver__initialize(void) {
+  s_kernel_receiver_available = true;
+  s_kernel_receiver = (struct pbl_pp_receiver *)0xffaaffaa;
+  prv_reset_receivers();
   fake_kernel_malloc_init();
   fake_kernel_malloc_enable_stats(true);
-  RESET_FAKE(app_install_mark_prioritized);
-  s_current_app_md = nullptr;
-  s_get_app_uuid_rc = -EINVAL;
-  s_bound_app_uuid = UUID_INVALID;
+  // A non-JS app without an app session, served by the hybrid session.
+  s_current_app_md = &s_app_a_md;
+  memset(s_fake_sessions, 0, sizeof(s_fake_sessions));
+  s_fake_sessions[FAKE_SESSION_HYBRID].open = true;
+  s_session = SESSION(FAKE_SESSION_HYBRID);
 }
 
 void test_app_message_receiver__cleanup(void) {
+  // Left open by a failed test.
+  app_message_receiver_close();
   fake_sys_work_callbacks_cleanup();
   fake_kernel_malloc_deinit();
 }
@@ -355,19 +424,26 @@ void test_app_message_receiver__receive_multi_chunk_push_while_open_close_toggle
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// App sessions: only reach the app they are bound to
+// Sessions: the running app only hears from the session it replies on
 
 extern const struct pbl_pp_endpoint pbl_pp_endpoint_0x0030;
 
-static const PebbleProcessMd s_app_a_md = {
-  .uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2, 0xa2, 0x4e, 0x6f, 0x8f,
-                   0x3b, 0x2c, 0x01),
-};
+static void prv_open(enum fake_session fake, const Uuid *app_uuid) {
+  s_fake_sessions[fake].open = true;
+  s_fake_sessions[fake].app_uuid = (app_uuid != nullptr) ? *app_uuid : UUID_INVALID;
+}
 
-static const Uuid s_app_b_uuid = UuidMake(0xa4, 0x83, 0x2a, 0x0e, 0x74, 0x54, 0x45, 0x32, 0xb2,
-                                          0xa2, 0x4e, 0x6f, 0x8f, 0x3b, 0x2c, 0x02);
+//! Asserts the app may reply on the session it received from.
+static void prv_assert_reply_session(struct pbl_pp_session *session) {
+  struct pbl_pp_session *reply_session = s_app_message_pp_received_session;
+
+  cl_assert_equal_p(reply_session, session);
+  app_session_sanitize(&reply_session);
+  cl_assert_equal_p(reply_session, session);
+}
 
 static void prv_assert_push_delivered(void) {
+  prv_reset_receivers();
   struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
 
   s_rcv_imp->finish(r);
@@ -379,11 +455,13 @@ static void prv_assert_push_delivered(void) {
   cl_assert_equal_i(s_app_message_pp_received_length, sizeof(s_push));
   cl_assert_equal_m(&s_push, s_app_message_pp_buffer, sizeof(s_push));
   cl_assert_equal_i(app_install_mark_prioritized_fake.call_count, 1);
+  prv_assert_reply_session(s_session);
 
   prv_destroy_inbox();
 }
 
 static void prv_assert_push_nacked(void) {
+  prv_reset_receivers();
   struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
 
   // Only the header goes to the system receiver, which nacks it.
@@ -405,37 +483,106 @@ void test_app_message_receiver__endpoint_allows_app_sessions(void) {
 }
 
 void test_app_message_receiver__app_session_of_running_app_delivered(void) {
-  s_current_app_md = &s_app_a_md;
-  s_get_app_uuid_rc = 0;
-  s_bound_app_uuid = s_app_a_md.uuid;
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  s_session = SESSION(FAKE_SESSION_APP);
 
   prv_assert_push_delivered();
 }
 
 void test_app_message_receiver__app_session_of_other_app_nacked(void) {
-  s_current_app_md = &s_app_a_md;
-  s_get_app_uuid_rc = 0;
-  s_bound_app_uuid = s_app_b_uuid;
+  prv_open(FAKE_SESSION_APP, &s_app_b_uuid);
+  s_session = SESSION(FAKE_SESSION_APP);
 
   prv_assert_push_nacked();
 }
 
-void test_app_message_receiver__app_session_without_running_app_nacked(void) {
-  s_get_app_uuid_rc = 0;
-  s_bound_app_uuid = s_app_a_md.uuid;
+void test_app_message_receiver__no_running_app_nacked(void) {
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  s_current_app_md = nullptr;
 
+  s_session = SESSION(FAKE_SESSION_APP);
+  prv_assert_push_nacked();
+  s_session = SESSION(FAKE_SESSION_HYBRID);
   prv_assert_push_nacked();
 }
 
 void test_app_message_receiver__closed_session_nacked(void) {
-  s_current_app_md = &s_app_a_md;
-  s_get_app_uuid_rc = -ENOTCONN;
+  s_session = SESSION(FAKE_SESSION_APP);
 
   prv_assert_push_nacked();
 }
 
-void test_app_message_receiver__other_sessions_reach_running_app(void) {
-  s_current_app_md = &s_app_a_md;
+void test_app_message_receiver__hybrid_push_nacked_while_app_session_open(void) {
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+
+  prv_assert_push_nacked();
+}
+
+void test_app_message_receiver__hybrid_ack_ignored_while_app_session_open(void) {
+  static const AppMessageAck ack = {
+    .header = {
+      .command = CMD_ACK,
+      .transaction_id = 0xa5,
+    },
+  };
+
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  cl_assert(app_message_receiver_open(sizeof(AppMessagePush)));
+
+  struct pbl_pp_receiver *r = s_rcv_imp->prepare(s_session, &s_app_message_endpoint, sizeof(ack));
+  cl_assert(r != nullptr);
+  s_rcv_imp->write(r, (const uint8_t *)&ack, sizeof(ack));
+  s_rcv_imp->finish(r);
+  prv_process_events();
+
+  // Left to the system receiver, which only nacks pushes.
+  cl_assert(s_kernel_receiver_finish_called);
+  cl_assert_equal_i(s_app_message_pp_received_length, 0);
+
+  prv_destroy_inbox();
+}
+
+void test_app_message_receiver__js_app_push_over_its_app_session_nacked(void) {
+  s_current_app_md = &s_js_app_a_md;
+  prv_open(FAKE_SESSION_SYSTEM, nullptr);
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  s_session = SESSION(FAKE_SESSION_APP);
+
+  prv_assert_push_nacked();
+}
+
+void test_app_message_receiver__js_app_push_over_system_session_delivered(void) {
+  s_current_app_md = &s_js_app_a_md;
+  prv_open(FAKE_SESSION_SYSTEM, nullptr);
+  prv_open(FAKE_SESSION_APP, &s_app_a_md.uuid);
+  s_session = SESSION(FAKE_SESSION_SYSTEM);
 
   prv_assert_push_delivered();
+}
+
+void test_app_message_receiver__no_app_session_system_and_hybrid_delivered(void) {
+  prv_open(FAKE_SESSION_SYSTEM, nullptr);
+
+  s_session = SESSION(FAKE_SESSION_HYBRID);
+  prv_assert_push_delivered();
+
+  // As before app sessions, though the app can only reply on the hybrid session.
+  s_session = SESSION(FAKE_SESSION_SYSTEM);
+  prv_reset_receivers();
+  struct pbl_pp_receiver *r = prv_create_inbox_prepare_and_write();
+  s_rcv_imp->finish(r);
+  prv_process_events();
+  cl_assert_equal_i(s_app_message_pp_received_length, sizeof(s_push));
+  prv_destroy_inbox();
+
+  s_current_app_md = &s_js_app_a_md;
+  s_session = SESSION(FAKE_SESSION_SYSTEM);
+  prv_assert_push_delivered();
+  s_session = SESSION(FAKE_SESSION_HYBRID);
+  prv_reset_receivers();
+  r = prv_create_inbox_prepare_and_write();
+  s_rcv_imp->finish(r);
+  prv_process_events();
+  cl_assert_equal_i(s_app_message_pp_received_length, sizeof(s_push));
+  prv_destroy_inbox();
 }

@@ -7,6 +7,7 @@ pbl_clar_test(test_app_message_receiver
     pebble/applib/app_message/app_message_receiver.c
     pebble/services/app_message/app_message_receiver.c
     pebble/services/app_inbox_service/service.c
+    pebble/services/app_session/app_session.c
   OVERRIDES applib_malloc
 )
 

@@ -1,7 +1,6 @@
 /* SPDX-FileCopyrightText: 2024 Google LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <errno.h>
 #include <stdint.h>
 
 #include <pbl/analytics/analytics.h>
@@ -10,10 +9,10 @@
 #include <pbl/pp/endpoint.h>
 #include <pbl/pp/session.h>
 #include <pbl/util/math.h>
-#include <pbl/util/uuid.h>
 
 #include <applib/app_message/app_message_internal.h>
 #include <pebble/services/app_inbox_service.h>
+#include <pebble/services/app_session.h>
 #include <process_management/app_install_manager.h>
 #include <process_management/app_manager.h>
 
@@ -69,21 +68,21 @@ static bool prv_fwd_prepare(AppMessageReceiver *rcv, struct pbl_pp_session *sess
   return true;
 }
 
-//! An app session only reaches the app it is bound to; other sessions reach the running app.
+//! The running app only hears from the session it replies on, see app_session_sanitize(). Apps
+//! without an app session also hear from any system or hybrid session, as before app sessions.
 static bool prv_may_reach_running_app(struct pbl_pp_session *session) {
-  Uuid bound_uuid;
-  const int rc = pbl_pp_session_get_app_uuid(session, &bound_uuid);
+  const PebbleProcessMd *md = app_manager_get_current_app_md();
+  enum pbl_pp_destination destination;
 
-  if (rc == -EINVAL) {
-    return true;
-  }
-  if (rc != 0) {
+  if (md == nullptr || pbl_pp_session_get_destination(session, &destination) != 0) {
     return false;
   }
+  if (session == app_session_get_current()) {
+    return true;
+  }
 
-  const PebbleProcessMd *md = app_manager_get_current_app_md();
-
-  return (md != nullptr) && uuid_equal(&md->uuid, &bound_uuid);
+  return (destination != PBL_PP_DESTINATION_APP) &&
+         (pbl_pp_session_get_app_for(&md->uuid) == nullptr);
 }
 
 static void prv_write(const uint8_t *data, size_t length) {
@@ -123,7 +122,7 @@ static struct pbl_pp_receiver *prv_app_message_receiver_prepare(
   // Messages that may not reach the app are left to the system receiver, which nacks pushes.
   const bool may_reach_app = prv_may_reach_running_app(session);
   if (!may_reach_app) {
-    PBL_LOG_DBG("App session not bound to the running app");
+    PBL_LOG_DBG("Session may not reach the running app");
   }
   if (may_reach_app &&
       app_inbox_service_begin(AppInboxServiceTagAppMessageReceiver, total_size, session)) {
