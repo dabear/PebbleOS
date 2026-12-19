@@ -7,6 +7,7 @@
 #include <errno.h>
 
 #include <pbl/kernel/malloc.h>
+#include <pbl/kernel/section.h>
 #include <pbl/pp/send.h>
 #include <pbl/pp/session.h>
 #include <pbl/pp/transport.h>
@@ -565,6 +566,20 @@ void test_session__remote_info_events(void) {
 
   pbl_pp_session_close(app);
   pbl_pp_session_close(system);
+}
+
+PBL_ITERABLE_SECTION_DECLARE(const struct pbl_pp_session_listener, pp_listeners);
+
+// What kind of session it was is not known anymore.
+void test_session__remote_info_of_closed_session_puts_no_event(void) {
+  struct pbl_pp_session *app = pbl_pp_session_open_app(&s_gatt, &s_app_a);
+  pbl_pp_session_close(app);
+
+  PBL_ITERABLE_SECTION_FOREACH(const struct pbl_pp_session_listener, pp_listeners, l) {
+    l->callback(app, PBL_PP_SESSION_REMOTE_INFO, l->user_data);
+  }
+
+  cl_assert_equal_i(s_events, 0);
 }
 
 void test_session__open_app_requests_version(void) {

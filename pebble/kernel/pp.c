@@ -62,8 +62,11 @@ static void prv_put_remote_info_event(struct pbl_pp_session *session) {
     .type = PEBBLE_REMOTE_APP_INFO_EVENT,
     .bluetooth.app_info_event.os = pbl_pp_session_get_remote_os(session),
   };
+  enum pbl_pp_destination destination;
 
-  if (!pbl_pp_session_is_app(session)) {
+  // Not for a session that closed meanwhile either, it may have been an app session.
+  if (pbl_pp_session_get_destination(session, &destination) == 0 &&
+      destination != PBL_PP_DESTINATION_APP) {
     event_put(&event);
   }
 }
