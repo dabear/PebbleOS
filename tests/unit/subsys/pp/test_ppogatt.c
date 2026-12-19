@@ -1428,6 +1428,115 @@ PBL_TEST(ppogatt, system_service_at_any_instance) {
   }
 }
 
+static void prv_advance_until_resets_run_out(void) {
+  const int ticks =
+      (PPOGATT_TIMEOUT_COUNT_MAX + PPOGATT_RESET_COUNT_MAX + 1) * PPOGATT_TIMEOUT_TICKS;
+  for (int i = 0; i < ticks; ++i) {
+    fake_wallclock_work_advance(1, PPOGATT_TIMEOUT_TICK_INTERVAL_SECS);
+    fake_comm_session_process_send_next();
+  }
+  fake_gatt_client_op_clear_write_list();
+}
+
+//! The pending retry of a stalled app client: nothing else waits that long.
+static struct pbl_delayed_work *prv_get_stall_retry(void) {
+  struct pbl_delayed_work *retry = nullptr;
+
+  for (size_t i = 0; i < PBL_ARRAY_SIZE(s_fake_work_pending); i++) {
+    struct pbl_delayed_work *dwork = s_fake_work_pending[i];
+    if (dwork != nullptr && fake_work_timeout_ms(dwork) >= PPOGATT_STALL_RETRY_DELAY_SECS * 1000U) {
+      pbl_test_assert(retry == nullptr);
+      retry = dwork;
+    }
+  }
+  return retry;
+}
+
+// The system service never starts over by itself, in recovery firmwares too.
+
+PBL_TEST(ppogatt, stalled_system_client_never_starts_over) {
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META];
+
+  // The system service never answers: disconnected as often as allowed, then stalled.
+  for (int i = 0; i <= PPOGATT_DISCONNECT_COUNT_MAX; i++) {
+    pbl_pp_gatt_destroy();
+    pbl_pp_gatt_create();
+    pbl_pp_gatt_discover(0);
+    prv_service_discovered(0, 0);
+    fake_gatt_client_op_assert_read(meta);
+    prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_system, sizeof(s_meta_system),
+                                    0);
+    fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+    prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+    prv_advance_until_resets_run_out();
+  }
+  pbl_test_assert_eq(s_num_terminations, PPOGATT_DISCONNECT_COUNT_MAX);
+  pbl_test_assert(prv_get_stall_retry() == nullptr);
+
+  const int num_starts = s_num_starts;
+  pbl_pp_gatt_handle_services_changed();
+  pbl_test_assert_eq(s_num_starts, num_starts);
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+  pbl_test_assert(prv_get_stall_retry() == nullptr);
+  pbl_test_assert_eq(s_num_terminations, PPOGATT_DISCONNECT_COUNT_MAX);
+  pbl_test_assert_eq(ppogatt_get_disconnect_counter(), PPOGATT_DISCONNECT_COUNT_MAX + 1);
+
+  // Only the phone brings it back.
+  prv_receive_reset_request(data);
+  prv_receive_reset_complete(data);
+  pbl_test_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+PBL_TEST(ppogatt, services_changed_keeps_a_system_client_without_a_session) {
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META];
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  fake_gatt_client_op_assert_read(meta);
+  prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_system, sizeof(s_meta_system), 0);
+  fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+  prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+  prv_assert_sent_reset_request(data);
+  const int num_starts = s_num_starts;
+
+  pbl_pp_gatt_handle_services_changed();
+  pbl_test_assert_eq(s_num_starts, num_starts);
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+
+  // Its handshake carries on.
+  prv_receive_reset_complete(data);
+  prv_assert_sent_reset_complete(data);
+  pbl_test_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+PBL_TEST(ppogatt, system_only_never_starts_a_service_over) {
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t app_meta = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_META];
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  prv_open_discovered_service(0, &s_meta_system);
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  prv_send_acknowledged(system, data, 0);
+  // The service of an app is refused.
+  prv_service_discovered(1, 0);
+  fake_gatt_client_op_assert_read(app_meta);
+  prv_handle_read_or_notification(app_meta, (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
+  prv_service_discovered(2, -ENOENT);
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+  const int num_starts = s_num_starts;
+
+  pbl_pp_gatt_handle_services_changed();
+  pbl_test_assert_eq(s_num_starts, num_starts);
+  pbl_test_assert_eq(ppogatt_client_count(), 1);
+  pbl_test_assert(prv_get_stall_retry() == nullptr);
+  pbl_test_assert_eq(s_num_terminations, 0);
+  pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
+  prv_send_acknowledged(system, data, 1);
+}
+#endif
+
 #ifndef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
 // Services of third party phone apps
 ///////////////////////////////////////////////////////////
@@ -1544,16 +1653,6 @@ PBL_TEST(ppogatt, service_of_same_app_replaces_only_the_older_one) {
   pbl_test_assert_eq(fake_comm_session_close_call_count(), 1);
 }
 
-static void prv_advance_until_resets_run_out(void) {
-  const int ticks =
-      (PPOGATT_TIMEOUT_COUNT_MAX + PPOGATT_RESET_COUNT_MAX + 1) * PPOGATT_TIMEOUT_TICKS;
-  for (int i = 0; i < ticks; ++i) {
-    fake_wallclock_work_advance(1, PPOGATT_TIMEOUT_TICK_INTERVAL_SECS);
-    fake_comm_session_process_send_next();
-  }
-  fake_gatt_client_op_clear_write_list();
-}
-
 //! Sends a packet the phone never acknowledges, then lets every timeout and reset run out.
 static void prv_time_out_until_resets_run_out(struct pbl_pp_session *session,
                                               pbl_bt_characteristic_t data) {
@@ -1643,20 +1742,6 @@ PBL_TEST(ppogatt, stalled_app_client_reclaimed_when_its_service_moved_or_is_gone
   prv_service_discovered(1, -ENOENT);
   pbl_test_assert_eq(ppogatt_client_count(), 1);
   pbl_test_assert_ptr_eq(pbl_pp_session_get_system(), system);
-}
-
-//! The pending retry of a stalled app client: nothing else waits that long.
-static struct pbl_delayed_work *prv_get_stall_retry(void) {
-  struct pbl_delayed_work *retry = nullptr;
-
-  for (size_t i = 0; i < PBL_ARRAY_SIZE(s_fake_work_pending); i++) {
-    struct pbl_delayed_work *dwork = s_fake_work_pending[i];
-    if (dwork != nullptr && fake_work_timeout_ms(dwork) >= PPOGATT_STALL_RETRY_DELAY_SECS * 1000U) {
-      pbl_test_assert(retry == nullptr);
-      retry = dwork;
-    }
-  }
-  return retry;
 }
 
 //! Lets the delay of the retry of a stalled app client pass.
