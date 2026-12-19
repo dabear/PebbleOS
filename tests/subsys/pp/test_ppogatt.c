@@ -1864,6 +1864,91 @@ void test_ppogatt__services_changed_starts_over_only_app_clients_without_a_sessi
   cl_assert_equal_i(fake_comm_session_close_call_count(), 0);
 }
 
+// The system service never starts over by itself, in recovery firmwares too.
+
+void test_ppogatt__stalled_system_client_never_starts_over(void) {
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META];
+
+  // The system service never answers: disconnected as often as allowed, then stalled.
+  for (int i = 0; i <= PPOGATT_DISCONNECT_COUNT_MAX; i++) {
+    pbl_pp_gatt_destroy();
+    pbl_pp_gatt_create();
+    pbl_pp_gatt_discover(0);
+    prv_service_discovered(0, 0);
+    fake_gatt_client_op_assert_read(meta);
+    prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_system, sizeof(s_meta_system),
+                                    0);
+    fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+    prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+    prv_advance_until_resets_run_out();
+  }
+  cl_assert_equal_i(s_num_terminations, PPOGATT_DISCONNECT_COUNT_MAX);
+  cl_assert(prv_get_stall_retry() == nullptr);
+
+  const int num_starts = s_num_starts;
+  pbl_pp_gatt_handle_services_changed();
+  cl_assert_equal_i(s_num_starts, num_starts);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+  cl_assert(prv_get_stall_retry() == nullptr);
+  cl_assert_equal_i(s_num_terminations, PPOGATT_DISCONNECT_COUNT_MAX);
+  cl_assert_equal_i(ppogatt_get_disconnect_counter(), PPOGATT_DISCONNECT_COUNT_MAX + 1);
+
+  // Only the phone brings it back.
+  prv_receive_reset_request(data);
+  prv_receive_reset_complete(data);
+  cl_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+void test_ppogatt__services_changed_keeps_a_system_client_without_a_session(void) {
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META];
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  fake_gatt_client_op_assert_read(meta);
+  prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_system, sizeof(s_meta_system), 0);
+  fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+  prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+  prv_assert_sent_reset_request(data);
+  const int num_starts = s_num_starts;
+
+  pbl_pp_gatt_handle_services_changed();
+  cl_assert_equal_i(s_num_starts, num_starts);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+
+  // Its handshake carries on.
+  prv_receive_reset_complete(data);
+  prv_assert_sent_reset_complete(data);
+  cl_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+void test_ppogatt__system_only_never_starts_a_service_over(void) {
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t app_meta = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_META];
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  prv_open_discovered_service(0, &s_meta_system);
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  prv_send_acknowledged(system, data, 0);
+  // The service of an app is refused.
+  prv_service_discovered(1, 0);
+  fake_gatt_client_op_assert_read(app_meta);
+  prv_handle_read_or_notification(app_meta, (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
+  prv_service_discovered(2, -ENOENT);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+  const int num_starts = s_num_starts;
+
+  pbl_pp_gatt_handle_services_changed();
+  cl_assert_equal_i(s_num_starts, num_starts);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+  cl_assert(prv_get_stall_retry() == nullptr);
+  cl_assert_equal_i(s_num_terminations, 0);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  prv_send_acknowledged(system, data, 1);
+#endif
+}
+
 //! The service of one of the watch apps of the tests below.
 static PPoGATTMeta prv_meta_of_app(uint8_t app) {
   PPoGATTMeta meta = s_meta_app;
