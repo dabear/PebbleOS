@@ -64,6 +64,14 @@ pbl_clar_test(test_meta
     CONFIG_PP_LOG_LEVEL=0
 )
 
+pbl_clar_test(test_pp_analytics
+  SOURCES
+    subsys/pp/analytics.c
+  INCLUDES subsys/pp
+  DEFINES
+    CONFIG_PP_LOG_LEVEL=0
+)
+
 pbl_clar_test(test_ppogatt
   MODULES rand
   SOURCES
