@@ -274,11 +274,11 @@ def test_forward_version_unsupported(dut, watch, phones, meta):
 
 
 @BOTH
-def test_forward_app_service_refused(dut, watch, phones):
-    """A third-party app's service gets no session."""
+def test_forward_app_service_opens_app_session(dut, watch, phones):
+    """A third-party app's service gets an app session, never a system one."""
     since = dut.logs.mark()
     phone = phones(ppogatt=FORWARD, forward_meta=_meta(0, 1, APP_UUID))
-    with pytest.raises(WatchTimeout):
-        phone.connect()
-    dut.wait_for_log(r"Not the service of the Pebble app", 10, since)
-    assert not dut.logs.find(SESSION_OPENED, since)
+    # The link alone: an app session cannot reach the system endpoints libpebble2 starts with.
+    phone.link.open()
+    dut.wait_for_log(r"Session event: is_open=1, destination=A", 10, since)
+    assert not dut.logs.find(r"is_open=1, destination=[SH], transport=PPoGATT", since)
