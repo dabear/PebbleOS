@@ -879,6 +879,12 @@ static void prv_meta_read_retry_fn(struct pbl_work *work) {
 
 // -------------------------------------------------------------------------------------------------
 
+//! Reversed PPoG has priority over the system service only; app services coexist with it.
+static bool prv_yields_to_reversed(enum pbl_pp_destination destination) {
+  return destination != PBL_PP_DESTINATION_APP &&
+         s_reversed_active_conn_handle == s_forward_conn_handle;
+}
+
 static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, size_t value_length,
                                  int error) {
   const uint32_t elapsed_ms = (pbl_uptime_ticks() - client->created_ticks) * 1000 / PBL_TICK_HZ;
@@ -923,9 +929,7 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
                                                                        : PBL_PP_DESTINATION_SYSTEM;
   }
 
-  // Reversed PPoG has priority over the system service only; app services coexist with it.
-  if (destination != PBL_PP_DESTINATION_APP &&
-      s_reversed_active_conn_handle == s_forward_conn_handle) {
+  if (prv_yields_to_reversed(destination)) {
     PBL_LOG_DBG("Reversed PPoG active, skipping forward");
     prv_delete_client(client, false /* is_disconnected */, DeleteReason_DuplicateServer);
     return;
@@ -946,6 +950,13 @@ static void prv_handle_meta_read(PPoGATTClient *client, const uint8_t *value, si
   // Re-validate client pointer after releasing lock, as it may have been removed
   client = prv_find_forward_client_with_instance(instance);
   if (!client) {
+    return;
+  }
+
+  // Likewise for reversed PPoG, whose take over skips a client still reading its meta
+  if (prv_yields_to_reversed(destination)) {
+    PBL_LOG_DBG("Reversed PPoG took over, dropping forward");
+    prv_delete_client(client, false /* is_disconnected */, DeleteReason_DuplicateServer);
     return;
   }
 

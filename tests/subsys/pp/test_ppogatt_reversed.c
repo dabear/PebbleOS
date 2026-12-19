@@ -60,7 +60,16 @@ int pbl_bt_gattc_service_rediscover(struct pbl_bt_gattc_service *svc) {
 void pbl_bt_gattc_service_stop(struct pbl_bt_gattc_service *svc) {
 }
 
+//! Called once by the next subscription, which the transport makes without its lock.
+static void (*s_during_subscribe)(void);
+
 int pbl_bt_gattc_service_subscribe(struct pbl_bt_gattc_service *svc, uint8_t chr, bool enable) {
+  void (*const during_subscribe)(void) = s_during_subscribe;
+
+  s_during_subscribe = nullptr;
+  if (during_subscribe != nullptr) {
+    during_subscribe();
+  }
   return 0;
 }
 
@@ -171,6 +180,7 @@ void test_ppogatt_reversed__initialize(void) {
   fake_gatt_client_op_init();
   fake_gatt_client_subscriptions_init();
   fake_comm_session_init();
+  s_during_subscribe = nullptr;
   pbl_pp_gatt_configure(&(const struct pbl_pp_gatt_config){.serial_number = SERIAL_NUMBER});
   pbl_pp_gatt_create();
   pbl_pp_gatt_discover(CONN_HANDLE);
@@ -277,6 +287,38 @@ void test_ppogatt_reversed__system_service_dropped_while_reversed_active(void) {
   pbl_pp_gatt_handle_service_discovered(0);
   prv_phone_answers_meta(0, &meta_hybrid);
   cl_assert_equal_i(ppogatt_client_count(), 1);
+}
+
+// The main thread runs both, so they do not interleave today.
+void test_ppogatt_reversed__system_service_dropped_by_take_over_while_subscribing(void) {
+  ppogatt_reversed_handle_subscribed(CONN_HANDLE);
+  pbl_pp_gatt_handle_service_discovered(0);
+  pbl_pp_gatt_handle_service_discovered(1);
+  cl_assert_equal_i(ppogatt_client_count(), 3);
+
+  s_during_subscribe = prv_phone_sends_reversed_reset_request;
+  prv_phone_answers_meta(0, &s_meta_system);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+
+  // The answer to the subscription finds no client, which is fine.
+  pbl_pp_gatt_handle_subscribe(0, true, 0);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+
+  // The reversed client is the one that is left, next to the service of the app.
+  prv_phone_sends_reversed_reset_complete();
+  cl_assert_equal_i(fake_comm_session_open_call_count(), 1);
+  prv_phone_answers_meta(1, &s_meta_app);
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+}
+
+void test_ppogatt_reversed__app_service_kept_by_take_over_while_subscribing(void) {
+  ppogatt_reversed_handle_subscribed(CONN_HANDLE);
+  pbl_pp_gatt_handle_service_discovered(1);
+
+  s_during_subscribe = prv_phone_sends_reversed_reset_request;
+  prv_phone_answers_meta(1, &s_meta_app);
+
+  cl_assert_equal_i(ppogatt_client_count(), 2);
 }
 
 void test_ppogatt_reversed__take_over_keeps_app_clients_and_their_sessions(void) {
