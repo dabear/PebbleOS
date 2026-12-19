@@ -51,7 +51,8 @@ bool app_session_has_capability(enum pbl_pp_capability capability) {
   }
 
   uint64_t new_capabilities = cached_capabilities;
-  if (app_session) {
+  // App sessions update the cache once their capabilities are known, see prv_session_cb().
+  if (app_session && !pbl_pp_session_is_app(app_session)) {
     // Connected, grab fresh capabilities data:
     new_capabilities = pbl_pp_session_get_capabilities(app_session);
 
@@ -124,15 +125,42 @@ static void prv_set_system_capabilities(const struct pbl_pp_capabilities *capabi
   event_put(&event);
 }
 
+static void prv_set_app_capabilities(const Uuid *app_uuid, uint64_t capabilities) {
+  struct pbl_settings_file settings_file;
+  uint64_t cached_capabilities = 0;
+
+  if (prv_open_locked(&settings_file) != 0) {
+    return;
+  }
+  if (pbl_settings_get(&settings_file, app_uuid, sizeof(*app_uuid), &cached_capabilities,
+                       sizeof(cached_capabilities)) != 0 ||
+      cached_capabilities != capabilities) {
+    pbl_settings_set(&settings_file, app_uuid, sizeof(*app_uuid), &capabilities,
+                     sizeof(capabilities));
+  }
+  prv_close_and_unlock(&settings_file);
+}
+
 static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_event event,
                            void *user_data) {
-  if (event == PBL_PP_SESSION_CAPABILITIES && !pbl_pp_session_is_app(session)) {
-    const struct pbl_pp_capabilities capabilities = {
-      .flags = pbl_pp_session_get_capabilities(session),
-    };
-
-    prv_set_system_capabilities(&capabilities);
+  if (event != PBL_PP_SESSION_CAPABILITIES) {
+    return;
   }
+
+  const uint64_t flags = pbl_pp_session_get_capabilities(session);
+  Uuid app_uuid;
+
+  // The phone app of an app session only speaks for its watch app.
+  if (pbl_pp_session_get_app_uuid(session, &app_uuid) == 0) {
+    prv_set_app_capabilities(&app_uuid, flags);
+    return;
+  }
+
+  const struct pbl_pp_capabilities capabilities = {
+    .flags = flags,
+  };
+
+  prv_set_system_capabilities(&capabilities);
 }
 
 PBL_PP_SESSION_LISTENER_DEFINE(app_session_capabilities, prv_session_cb, nullptr);
