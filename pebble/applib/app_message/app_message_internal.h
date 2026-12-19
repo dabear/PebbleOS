@@ -134,6 +134,3 @@ void app_message_inbox_handle_dropped_messages(uint32_t num_drops);
 
 void app_message_app_protocol_msg_callback(struct pbl_pp_session *session, const uint8_t *data,
                                            size_t length, AppInboxConsumerInfo *consumer_info);
-
-void app_message_app_protocol_system_nack_callback(struct pbl_pp_session *session,
-                                                   const uint8_t *data, size_t length);

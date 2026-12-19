@@ -727,19 +727,3 @@ void test_app_message__oom(void) {
   cl_assert_equal_b(app_message_is_closed_inbound(), true);
   cl_assert_equal_b(app_message_is_closed_outbound(), true);
 }
-
-void test_app_message__kernel_nack_handler(void) {
-  prv_set_remote_receive_handler(prv_receive_ack_nack_callback);
-
-  const AppMessagePush push = {
-    .header = {
-      .command = CMD_PUSH,
-      .transaction_id = TEST_TRANSACTION_ID_2,
-    },
-  };
-  app_message_app_protocol_system_nack_callback(s_fake_app_comm_session, (const uint8_t *)&push,
-                                                sizeof(push));
-
-  prv_process_sent_data();
-  cl_assert_equal_b(s_nack_received_for_id_2, true);
-}
