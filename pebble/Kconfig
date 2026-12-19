@@ -94,6 +94,10 @@ config PP_TRANSPORT_GATT
     default y
     depends on PP && BT
 
+# Recovery firmwares only talk to the system app.
+config PP_TRANSPORT_GATT_SYSTEM_ONLY
+    default y if RECOVERY_FW
+
 config SHELL
     default y
     depends on CONSOLE

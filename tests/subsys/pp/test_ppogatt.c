@@ -403,7 +403,27 @@ void test_ppogatt__finds_pebble_app_and_3rd_party_app(void) {
                                   (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
   cl_assert_equal_b(ppogatt_has_client(), true);
   cl_assert_equal_i(ppogatt_get_destination(), PBL_PP_DESTINATION_SYSTEM);
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+  // Recovery firmwares refuse the service of the app.
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+#else
   cl_assert_equal_i(ppogatt_client_count(), 2);
+#endif
+}
+
+// Clar lists tests without preprocessing them: those of one build only are empty in the other.
+void test_ppogatt__system_only_refuses_app_services_of_any_session_type(void) {
+#ifdef CONFIG_PP_TRANSPORT_GATT_SYSTEM_ONLY
+  PPoGATTMeta meta = s_meta_app;
+
+  for (uint8_t type = 0; type < PPoGATTSessionTypeCount; ++type) {
+    meta.pp_session_type = type;
+    prv_notify_services_discovered(1);
+    prv_handle_read_or_notification(s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META],
+                                    (const uint8_t *)&meta, sizeof(meta), 0);
+    cl_assert_equal_i(ppogatt_client_count(), 0);
+  }
+#endif
 }
 
 void test_ppogatt__handles_unknown_read_response(void) {
