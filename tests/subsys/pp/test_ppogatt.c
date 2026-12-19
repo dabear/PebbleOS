@@ -57,6 +57,12 @@ bool pbl_pp_main_is_current(void) {
   return true;
 }
 
+static uint64_t s_uptime_ticks;
+
+uint64_t pbl_uptime_ticks(void) {
+  return s_uptime_ticks;
+}
+
 // Reversed PPoG only fires from a reversed-role client, which this test never creates.
 int ppogatt_reversed_service_notify(uint16_t conn_handle, const uint8_t *buf, uint16_t len) {
   cl_fail("unexpected call: no reversed client in this test");
@@ -85,15 +91,18 @@ static void prv_send_next(struct pbl_pp_session *session) {
 
 //! As many as the transport looks for.
 #define NUM_SERVICE_INSTANCES 8
+//! More than that, for the services that take the place of others.
+#define NUM_PHONE_SERVICES 10
 #define CHARACTERISTICS(_instance)                            \
   [_instance] = {                                             \
     [PBL_PP_GATT_CHARACTERISTIC_DATA] = (_instance) * 10 + 1, \
     [PBL_PP_GATT_CHARACTERISTIC_META] = (_instance) * 10 + 2, \
   }
 static pbl_bt_characteristic_t
-    s_characteristics[NUM_SERVICE_INSTANCES][PBL_PP_GATT_CHARACTERISTIC_NUM] = {
+    s_characteristics[NUM_PHONE_SERVICES][PBL_PP_GATT_CHARACTERISTIC_NUM] = {
       CHARACTERISTICS(0), CHARACTERISTICS(1), CHARACTERISTICS(2), CHARACTERISTICS(3),
       CHARACTERISTICS(4), CHARACTERISTICS(5), CHARACTERISTICS(6), CHARACTERISTICS(7),
+      CHARACTERISTICS(8), CHARACTERISTICS(9),
 };
 
 static const pbl_bt_characteristic_t s_unknown_characteristics = 0x55;
@@ -106,16 +115,23 @@ static const pbl_bt_characteristic_t s_unknown_characteristics = 0x55;
 // is told by its reference in s_characteristics.
 
 static pbl_bt_characteristic_t prv_ref(uint8_t instance, uint8_t chr) {
-  return (instance < NUM_SERVICE_INSTANCES) ? s_characteristics[instance][chr]
-                                            : s_unknown_characteristics;
+  return (instance < NUM_PHONE_SERVICES) ? s_characteristics[instance][chr]
+                                         : s_unknown_characteristics;
 }
 
+//! The service client started for each of the phone's services, by position.
+static struct pbl_bt_gattc_service *s_started[NUM_PHONE_SERVICES];
+//! The first of the array of the transport.
+static struct pbl_bt_gattc_service *s_first_service;
+static const struct pbl_bt_gattc_service_cb *s_service_cb;
+static int s_num_rediscoveries;
+
 static uint8_t prv_instance(pbl_bt_characteristic_t characteristic, uint8_t *chr_out) {
-  for (uint8_t i = 0; i < NUM_SERVICE_INSTANCES; i++) {
+  for (uint8_t i = 0; i < NUM_PHONE_SERVICES; i++) {
     for (uint8_t c = 0; c < PBL_PP_GATT_CHARACTERISTIC_NUM; c++) {
       if (s_characteristics[i][c] == characteristic) {
         *chr_out = c;
-        return i;
+        return (s_started[i] != nullptr) ? s_started[i] - s_first_service : i;
       }
     }
   }
@@ -123,14 +139,57 @@ static uint8_t prv_instance(pbl_bt_characteristic_t characteristic, uint8_t *chr
   return UNKNOWN_INSTANCE;
 }
 
-static struct pbl_bt_gattc_service *s_started[NUM_SERVICE_INSTANCES];
-static const struct pbl_bt_gattc_service_cb *s_service_cb;
-static int s_num_rediscoveries;
+//! Handles of the Data characteristics of the phone's services, by position.
+static uint16_t s_data_handles[NUM_PHONE_SERVICES];
+
+//! What is looked at without a service client.
+static struct {
+  uint8_t instance;
+  pbl_bt_gattc_discover_cb_t cb;
+  void *arg;
+} s_looks[2 * NUM_SERVICE_INSTANCES];
+static int s_num_looks;
+
+int pbl_bt_gattc_discover(uint16_t conn_handle, const ble_uuid_t *svc_uuid, uint8_t instance,
+                          const ble_uuid_t *const *chr_uuids, uint8_t num_chrs,
+                          pbl_bt_gattc_discover_cb_t cb, void *arg) {
+  cl_assert(s_num_looks < PBL_ARRAY_SIZE(s_looks));
+  s_looks[s_num_looks].instance = instance;
+  s_looks[s_num_looks].cb = cb;
+  s_looks[s_num_looks].arg = arg;
+  s_num_looks++;
+  return 0;
+}
+
+//! Answers what was looked at so far, for a phone with that many services.
+static void prv_answer_looks(int num_services) {
+  const int num_looks = s_num_looks;
+
+  for (int i = 0; i < num_looks; i++) {
+    struct pbl_bt_gattc_chr chrs[PBL_PP_GATT_CHARACTERISTIC_NUM] = {};
+    const bool is_there = s_looks[i].instance < num_services;
+
+    if (is_there) {
+      const uint16_t handle = s_data_handles[s_looks[i].instance];
+      chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].val_handle = handle;
+      chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].cccd_handle = handle + 1;
+      chrs[PBL_PP_GATT_CHARACTERISTIC_META].val_handle = handle + 2;
+    }
+    s_looks[i].cb(0, is_there ? 0 : -ENOENT, chrs, s_looks[i].arg);
+  }
+
+  s_num_looks -= num_looks;
+  memmove(s_looks, &s_looks[num_looks], s_num_looks * sizeof(s_looks[0]));
+}
 
 int pbl_bt_gattc_service_start(struct pbl_bt_gattc_service *svc, uint16_t conn_handle,
                                const struct pbl_bt_gattc_service_cb *cb) {
+  cl_assert(svc->instance < NUM_PHONE_SERVICES);
   if (s_started[svc->instance] != nullptr) {
     return -EALREADY;
+  }
+  if (s_first_service == nullptr) {
+    s_first_service = svc;
   }
   s_started[svc->instance] = svc;
   s_service_cb = cb;
@@ -151,6 +210,8 @@ void pbl_bt_gattc_service_stop(struct pbl_bt_gattc_service *svc) {
 
 static void prv_service_discovered(uint8_t instance, int status) {
   cl_assert(s_started[instance] != nullptr);
+  s_started[instance]->chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].val_handle =
+      (status == 0) ? s_data_handles[instance] : 0;
   s_service_cb->discovered(s_started[instance], status);
 }
 
@@ -354,6 +415,11 @@ void test_ppogatt__initialize(void) {
   memset(s_started, 0, sizeof(s_started));
   s_num_rediscoveries = 0;
   s_num_terminations = 0;
+  s_num_looks = 0;
+  s_uptime_ticks = 0;
+  for (int i = 0; i < NUM_PHONE_SERVICES; i++) {
+    s_data_handles[i] = 100 + i * 10;
+  }
   pbl_pp_gatt_configure(&(const struct pbl_pp_gatt_config){.serial_number = SERIAL_NUMBER});
   pbl_pp_gatt_create();
 }
@@ -370,6 +436,9 @@ static uint32_t prv_wallclock_work_count(void) {
 
 void test_ppogatt__cleanup(void) {
   pbl_pp_gatt_destroy();
+  // Answered once the phone is gone, which is to be ignored.
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert_equal_i(s_num_looks, 0);
   cl_assert_equal_i(ppogatt_client_count(), 0);
   cl_assert_equal_i(prv_wallclock_work_count(), 0);
   fake_wallclock_work_cleanup();
@@ -1498,14 +1567,7 @@ void test_ppogatt__service_of_same_app_replaces_only_the_older_one(void) {
   cl_assert_equal_i(fake_comm_session_close_call_count(), 1);
 }
 
-//! Sends a packet the phone never acknowledges, then lets every timeout and reset run out.
-static void prv_time_out_until_resets_run_out(struct pbl_pp_session *session,
-                                              pbl_bt_characteristic_t data) {
-  cl_assert(fake_comm_session_send_buffer_write_raw(session, s_short_data_fragment,
-                                                    sizeof(s_short_data_fragment)));
-  prv_send_next(session);
-  prv_assert_sent_data(data, 0, s_short_data_fragment, sizeof(s_short_data_fragment));
-
+static void prv_advance_until_resets_run_out(void) {
   const int ticks =
       (PPOGATT_TIMEOUT_COUNT_MAX + PPOGATT_RESET_COUNT_MAX + 1) * PPOGATT_TIMEOUT_TICKS;
   for (int i = 0; i < ticks; ++i) {
@@ -1513,6 +1575,16 @@ static void prv_time_out_until_resets_run_out(struct pbl_pp_session *session,
     fake_comm_session_process_send_next();
   }
   fake_gatt_client_op_clear_write_list();
+}
+
+//! Sends a packet the phone never acknowledges, then lets every timeout and reset run out.
+static void prv_time_out_until_resets_run_out(struct pbl_pp_session *session,
+                                              pbl_bt_characteristic_t data) {
+  cl_assert(fake_comm_session_send_buffer_write_raw(session, s_short_data_fragment,
+                                                    sizeof(s_short_data_fragment)));
+  prv_send_next(session);
+  prv_assert_sent_data(data, 0, s_short_data_fragment, sizeof(s_short_data_fragment));
+  prv_advance_until_resets_run_out();
 }
 
 void test_ppogatt__unresponsive_app_service_keeps_the_link_and_system_session(void) {
@@ -1610,6 +1682,251 @@ void test_ppogatt__stalled_app_client_whose_service_stays_restarts_on_reset_requ
   prv_assert_sent_reset_complete(app_data);
   prv_receive_reset_complete(app_data);
   prv_send_acknowledged(prv_assert_app_session(&s_meta_app.app_uuid), app_data, 0);
+}
+
+//! The service of one of the watch apps of the tests below.
+static PPoGATTMeta prv_meta_of_app(uint8_t app) {
+  PPoGATTMeta meta = s_meta_app;
+  meta.app_uuid.byte15 = app;
+  return meta;
+}
+
+static struct pbl_pp_session *prv_get_session_of_app(uint8_t app) {
+  const PPoGATTMeta meta = prv_meta_of_app(app);
+  return pbl_pp_session_get_app_for(&meta.app_uuid);
+}
+
+//! Up to the acknowledgment of the version request, so that the session can be left idle.
+static void prv_find_and_open_app_service(uint8_t position, uint8_t app) {
+  const PPoGATTMeta meta = prv_meta_of_app(app);
+  prv_service_discovered(position, 0);
+  prv_open_discovered_service(position, &meta);
+  prv_send_acknowledged(prv_assert_app_session(&meta.app_uuid),
+                        s_characteristics[position][PBL_PP_GATT_CHARACTERISTIC_DATA], 0);
+}
+
+//! As many services as are looked for: the system's first, then one of each of the apps 1 to 7.
+static void prv_fill_every_instance(void) {
+  pbl_pp_gatt_discover(0);
+  prv_service_discovered(0, 0);
+  prv_open_discovered_service(0, &s_meta_system);
+  prv_send_acknowledged(pbl_pp_session_get_system(),
+                        s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA], 0);
+  for (uint8_t app = 1; app < NUM_SERVICE_INSTANCES; app++) {
+    prv_find_and_open_app_service(app, app);
+  }
+}
+
+static void prv_stall_app(uint8_t app) {
+  struct pbl_pp_session *session = prv_get_session_of_app(app);
+  s_uptime_ticks++;
+  cl_assert(fake_comm_session_send_buffer_write_raw(session, s_short_data_fragment,
+                                                    sizeof(s_short_data_fragment)));
+  prv_send_next(session);
+  prv_advance_until_resets_run_out();
+  cl_assert_equal_p(prv_get_session_of_app(app), nullptr);
+}
+
+void test_ppogatt__new_app_service_takes_the_place_of_the_app_client_that_stalled_first(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_fill_every_instance();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  struct pbl_pp_session *healthy = prv_get_session_of_app(1);
+  prv_stall_app(5);
+  prv_stall_app(3);
+  const int close_count = fake_comm_session_close_call_count();
+
+  // The phone adds two.
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[5] == nullptr);
+  cl_assert(s_started[3] != nullptr);
+  prv_find_and_open_app_service(8, 8);
+
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[3] == nullptr);
+  prv_find_and_open_app_service(9, 9);
+
+  // No one else had to go, and no one else is looked for: none is stalled.
+  cl_assert_equal_i(s_num_looks, 0);
+  cl_assert_equal_i(ppogatt_client_count(), NUM_SERVICE_INSTANCES);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), close_count);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  cl_assert_equal_p(prv_get_session_of_app(1), healthy);
+
+  // Each session sends on the service it came from.
+  prv_send_acknowledged(system, s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA], 1);
+  prv_send_acknowledged(healthy, s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA], 1);
+  for (uint8_t app = 8; app < NUM_PHONE_SERVICES; app++) {
+    prv_send_acknowledged(prv_get_session_of_app(app),
+                          s_characteristics[app][PBL_PP_GATT_CHARACTERISTIC_DATA], 1);
+  }
+  fake_gatt_client_op_assert_no_write();
+
+  // The skipped services are still the stalled ones: nothing happens.
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[3] == nullptr);
+  cl_assert(s_started[5] == nullptr);
+  cl_assert_equal_i(ppogatt_client_count(), NUM_SERVICE_INSTANCES);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), close_count);
+}
+
+void test_ppogatt__new_app_service_refused_when_no_app_client_is_stalled(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_fill_every_instance();
+
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(NUM_PHONE_SERVICES);
+
+  cl_assert(s_started[8] == nullptr);
+  cl_assert_equal_i(ppogatt_client_count(), NUM_SERVICE_INSTANCES);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), 0);
+}
+
+void test_ppogatt__stalled_system_client_is_never_reclaimed(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  const pbl_bt_characteristic_t data = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_META];
+
+  // The system service never answers: disconnected as often as allowed, then stalled.
+  for (int i = 0; i <= PPOGATT_DISCONNECT_COUNT_MAX; i++) {
+    cl_assert_equal_i(s_num_terminations, i);
+    pbl_pp_gatt_destroy();
+    pbl_pp_gatt_create();
+    pbl_pp_gatt_discover(0);
+    prv_service_discovered(0, 0);
+    fake_gatt_client_op_assert_read(meta);
+    prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_system, sizeof(s_meta_system),
+                                    0);
+    fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+    prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+    prv_advance_until_resets_run_out();
+  }
+  cl_assert_equal_i(s_num_terminations, PPOGATT_DISCONNECT_COUNT_MAX);
+  for (uint8_t app = 1; app < NUM_SERVICE_INSTANCES; app++) {
+    prv_find_and_open_app_service(app, app);
+  }
+
+  // No app client is stalled.
+  pbl_pp_gatt_handle_services_changed();
+  cl_assert_equal_i(s_num_looks, 0);
+
+  // One is, after the system one.
+  prv_stall_app(4);
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[0] != nullptr);
+  cl_assert(s_started[4] == nullptr);
+  prv_find_and_open_app_service(8, 8);
+
+  // The system service comes back.
+  prv_receive_reset_request(data);
+  prv_receive_reset_complete(data);
+  cl_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+void test_ppogatt__stalled_app_client_kept_until_there_is_a_new_service(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  const pbl_bt_characteristic_t app_data = s_characteristics[3][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  prv_fill_every_instance();
+  prv_stall_app(3);
+
+  // Something else changed.
+  pbl_pp_gatt_handle_services_changed();
+  cl_assert_equal_i(s_num_looks, 1);
+  prv_answer_looks(NUM_SERVICE_INSTANCES);
+  cl_assert_equal_i(ppogatt_client_count(), NUM_SERVICE_INSTANCES);
+
+  // The phone app resets while the next one is looked for: it is not stalled any more.
+  pbl_pp_gatt_handle_services_changed();
+  prv_receive_reset_request(app_data);
+  prv_assert_sent_reset_complete(app_data);
+  prv_receive_reset_complete(app_data);
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[8] == nullptr);
+  cl_assert(prv_get_session_of_app(3) != nullptr);
+}
+
+//! The service of app 8 took the place of the one of app 1, next to the system's.
+static void prv_skip_app_1_for_app_8(void) {
+  prv_fill_every_instance();
+  prv_stall_app(1);
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(9);
+  prv_find_and_open_app_service(8, 8);
+  cl_assert(s_started[1] == nullptr);
+}
+
+void test_ppogatt__service_that_shifts_to_where_one_was_skipped_is_found(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_skip_app_1_for_app_8();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+
+  // The skipped service goes away: those after it shift down, the one of app 2 to its position.
+  memmove(&s_data_handles[1], &s_data_handles[2],
+          (NUM_PHONE_SERVICES - 2) * sizeof(s_data_handles[0]));
+  pbl_pp_gatt_handle_services_changed();
+  for (uint8_t position = 2; position < 8; position++) {
+    prv_find_and_open_app_service(position, position + 1);
+  }
+  prv_service_discovered(8, -ENOENT);
+  prv_answer_looks(8);
+  prv_find_and_open_app_service(1, 2);
+
+  for (uint8_t app = 2; app <= 8; app++) {
+    cl_assert(prv_get_session_of_app(app) != nullptr);
+  }
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  cl_assert_equal_i(ppogatt_client_count(), NUM_SERVICE_INSTANCES);
+}
+
+void test_ppogatt__system_service_that_shifts_to_where_one_was_skipped_is_found(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_skip_app_1_for_app_8();
+
+  // A service comes before all others, which shift up: the system's to the skipped position.
+  memmove(&s_data_handles[1], &s_data_handles[0],
+          (NUM_PHONE_SERVICES - 1) * sizeof(s_data_handles[0]));
+  s_data_handles[0] = 50;
+  pbl_pp_gatt_handle_services_changed();
+  prv_service_discovered(0, 0);
+  for (uint8_t position = 2; position <= 8; position++) {
+    prv_service_discovered(position, 0);
+  }
+  cl_assert_equal_p(pbl_pp_session_get_system(), nullptr);
+
+  prv_answer_looks(NUM_PHONE_SERVICES);
+  cl_assert(s_started[1] != nullptr);
+  cl_assert(s_started[8] == nullptr);
+  fake_gatt_client_op_deinit();
+  fake_gatt_client_op_init();
+  prv_service_discovered(1, 0);
+  prv_open_discovered_service(1, &s_meta_system);
+  cl_assert(pbl_pp_session_get_system() != nullptr);
+}
+
+void test_ppogatt__skipped_position_never_costs_a_healthy_session(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_skip_app_1_for_app_8();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  const int close_count = fake_comm_session_close_call_count();
+
+  // Another service where the skipped one was, while the others stay where they are.
+  s_data_handles[1]++;
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(9);
+  cl_assert(s_started[1] == nullptr);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), close_count);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+
+  // It is taken once an app client stalls and the services change again.
+  prv_stall_app(4);
+  pbl_pp_gatt_handle_services_changed();
+  prv_answer_looks(9);
+  cl_assert(s_started[4] == nullptr);
+  prv_find_and_open_app_service(1, 9);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
 }
 
 void test_ppogatt__app_service_reset_keeps_the_disconnect_counter(void) {

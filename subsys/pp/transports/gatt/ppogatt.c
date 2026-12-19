@@ -47,6 +47,25 @@ static const ble_uuid_t *const s_forward_chr_uuids[PBL_PP_GATT_CHARACTERISTIC_NU
 static struct pbl_bt_gattc_chr s_forward_chrs[FORWARD_SERVICES_MAX][PBL_PP_GATT_CHARACTERISTIC_NUM];
 static struct pbl_bt_gattc_service s_forward_services[FORWARD_SERVICES_MAX];
 
+//! What each of s_forward_services came to. It looks for the service at one position among the
+//! phone's PPoGATT services, its own index until it is reclaimed for another.
+static struct {
+  //! Tells the events of its former position from those of the current one.
+  uint32_t generation;
+  //! Handle of the Data characteristic, 0 unless the service was found.
+  uint16_t data_handle;
+  //! Whether the service is not there, or could not be looked for.
+  bool missing;
+} s_forward_searches[FORWARD_SERVICES_MAX];
+
+//! The services of stalled app clients that were reclaimed, which are not looked for. Positions
+//! shift when the phone adds or removes a service: the handle tells whether it is still the one.
+static struct {
+  uint8_t position;
+  //! Handle of the Data characteristic, 0 if unused.
+  uint16_t data_handle;
+} s_forward_skipped[FORWARD_SERVICES_MAX];
+
 typedef enum {
   StateDisconnectedReadingMeta,
   StateDisconnectedAwaitingMetaRetry,
@@ -71,6 +90,7 @@ typedef enum {
   DeleteReason_MetaDataReadFailure,
   DeleteReason_MetaDataInvalid,
   DeleteReason_CouldntOpenSession,
+  DeleteReason_StalledReclaimed,
   DeleteReasonCount,
 } DeleteReason;
 
@@ -164,6 +184,9 @@ typedef struct PPoGATTClient {
 
   //! Tick count when this client was created, for measuring handshake duration
   uint64_t created_ticks;
+
+  //! Tick count when this client stalled, for reclaiming the one that did first
+  uint64_t stalled_ticks;
 } PPoGATTClient;
 
 // -------------------------------------------------------------------------------------------------
@@ -211,6 +234,8 @@ static void prv_send_retry_fn(struct pbl_work *work);
 
 static void prv_forward_init(void);
 static void prv_forward_discover(uint8_t instance);
+static void prv_forward_seen(uint16_t conn_handle, int status, const struct pbl_bt_gattc_chr *chrs,
+                             void *arg);
 static void prv_forward_restart(void);
 static void prv_forward_stop(void);
 
@@ -500,6 +525,20 @@ static PPoGATTClient *prv_find_accepted_forward_client_same_app(const PPoGATTCli
                                     prv_forward_same_app_filter_callback, (void *)client);
 }
 
+//! The app client that stalled first, or null if none is stalled.
+static PPoGATTClient *prv_find_oldest_stalled_app_client(void) {
+  PPoGATTClient *oldest = nullptr;
+  for (PPoGATTClient *client = s_ppogatt_head; client;
+       client = (PPoGATTClient *)client->node.next) {
+    if (client->role == PPoGATTRoleForward && client->destination == PBL_PP_DESTINATION_APP &&
+        client->state == StateConnectedClosedAwaitingResetCompleteSelfInitiatedResetStalled &&
+        (!oldest || client->stalled_ticks <= oldest->stalled_ticks)) {
+      oldest = client;
+    }
+  }
+  return oldest;
+}
+
 // -------------------------------------------------------------------------------------------------
 
 static bool prv_reversed_conn_filter_callback(ListNode *found_node, void *data) {
@@ -591,6 +630,7 @@ static void prv_start_reset(PPoGATTClient *client) {
       // The link and the disconnect counter are the system session's: only stall, until the
       // phone app sends a reset request.
       client->state = StateConnectedClosedAwaitingResetCompleteSelfInitiatedResetStalled;
+      client->stalled_ticks = pbl_uptime_ticks();
       client->out.ack_timeout_state = AckTimeoutState_Inactive;
       prv_update_ack_timer();
       PBL_LOG_WRN("App service not responding, stalled");
@@ -1280,13 +1320,19 @@ typedef enum {
   ForwardEventUnsubscribed,
   ForwardEventRead,
   ForwardEventNotified,
+  //! What is at a position that none of s_forward_services looks for, the instance of the event.
+  ForwardEventSeen,
 } ForwardEventType;
 
 typedef struct {
   ForwardEventType type;
   uint32_t generation;
+  //! The one of s_forward_searches, but for ForwardEventSeen.
+  uint32_t search_generation;
   uint8_t instance;
   uint8_t characteristic;
+  //! Of the service discovered or seen.
+  uint16_t data_handle;
   int status;
   uint16_t length;
   uint8_t data[];
@@ -1303,10 +1349,160 @@ static void prv_forward_invalidate(uint8_t instance) {
   prv_unlock();
 }
 
+//! The position past all those looked for or skipped.
+static uint8_t prv_forward_next_position(void) {
+  uint8_t next = 0;
+  for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    next = PBL_MAX(next, s_forward_services[i].instance + 1);
+    if (s_forward_skipped[i].data_handle != 0) {
+      next = PBL_MAX(next, s_forward_skipped[i].position + 1);
+    }
+  }
+  return next;
+}
+
+//! Looks what is at a position, without a service client to spare for it.
+static void prv_forward_look_at(uint8_t position) {
+  ForwardEvent *event = pbl_malloc(sizeof(*event));
+  if (!event) {
+    PBL_LOG_ERR("PPoGATT service %u: out of memory", position);
+    return;
+  }
+
+  *event = (ForwardEvent){
+    .type = ForwardEventSeen,
+    .generation = s_forward_generation,
+    .instance = position,
+  };
+  const int rc = pbl_bt_gattc_discover(s_forward_conn_handle, &s_forward_svc_uuid.u, position,
+                                       s_forward_chr_uuids, PBL_PP_GATT_CHARACTERISTIC_NUM,
+                                       prv_forward_seen, event);
+  if (rc != 0) {
+    PBL_LOG_ERR("Could not look for PPoGATT service %u (%d)", position, rc);
+    pbl_free(event);
+  }
+}
+
+//! Looks for one more service than there are service clients, if a stalled app client could make
+//! room for it.
+static void prv_forward_look_for_next(void) {
+  for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_searches[i].data_handle == 0) {
+      return;
+    }
+  }
+
+  prv_lock();
+  const bool is_any_stalled = (prv_find_oldest_stalled_app_client() != nullptr);
+  prv_unlock();
+
+  if (is_any_stalled) {
+    prv_forward_look_at(prv_forward_next_position());
+  }
+}
+
+//! Deletes the app client that stalled first and skips its service from now on.
+//! @return Its instance, or FORWARD_SERVICES_MAX if none is stalled or too many are skipped.
+static uint8_t prv_forward_reclaim_stalled(void) {
+  uint8_t instance = FORWARD_SERVICES_MAX;
+
+  for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_skipped[i].data_handle != 0) {
+      continue;
+    }
+
+    prv_lock();
+    PPoGATTClient *client = prv_find_oldest_stalled_app_client();
+    if (client) {
+      instance = client->fwd.instance;
+      s_forward_skipped[i].position = s_forward_services[instance].instance;
+      s_forward_skipped[i].data_handle = s_forward_searches[instance].data_handle;
+      PBL_LOG_WRN("Reclaiming PPoGATT service %u from a stalled app client",
+                  s_forward_services[instance].instance);
+      // Not unsubscribed, as when a server is replaced: the service client is about to stop.
+      prv_delete_client(client, true /* is_disconnected */, DeleteReason_StalledReclaimed);
+    }
+    prv_unlock();
+    break;
+  }
+
+  return instance;
+}
+
+//! The service client to look for the service that is at @p position now.
+//! @return Its instance, or FORWARD_SERVICES_MAX if all are in use.
+static uint8_t prv_forward_make_room(uint8_t position) {
+  uint8_t last = 0;
+  for (uint8_t i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_searches[i].missing) {
+      return i;
+    }
+    if (s_forward_services[i].instance > s_forward_services[last].instance) {
+      last = i;
+    }
+  }
+
+  const uint8_t stalled = prv_forward_reclaim_stalled();
+  if (stalled != FORWARD_SERVICES_MAX || s_forward_services[last].instance < position) {
+    return stalled;
+  }
+
+  // The services shifted: the first ones have priority, as if none was skipped. The last one
+  // shifted too, so that its client just started over. One further along is not touched.
+  prv_lock();
+  const PPoGATTClient *client = prv_find_forward_client_with_instance(last);
+  const bool is_in_use = (client != nullptr && prv_is_accepted_forward_client(client));
+  prv_unlock();
+  if (is_in_use) {
+    return FORWARD_SERVICES_MAX;
+  }
+  prv_forward_invalidate(last);
+  return last;
+}
+
+static void prv_forward_handle_seen(uint8_t position, uint16_t data_handle, int status) {
+  int skipped = -1;
+  for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_skipped[i].data_handle != 0 && s_forward_skipped[i].position == position) {
+      skipped = i;
+    }
+  }
+
+  if (skipped >= 0 && status == -ENOENT) {
+    s_forward_skipped[skipped].data_handle = 0;
+  }
+  if (status != 0) {
+    return;
+  }
+  if (skipped >= 0 ? (s_forward_skipped[skipped].data_handle == data_handle)
+                   : (position != prv_forward_next_position())) {
+    // Still the service of the stalled client, or found meanwhile.
+    return;
+  }
+
+  const uint8_t instance = prv_forward_make_room(position);
+  if (instance == FORWARD_SERVICES_MAX) {
+    PBL_LOG_WRN("No room for PPoGATT service %u", position);
+    return;
+  }
+  if (skipped >= 0) {
+    s_forward_skipped[skipped].data_handle = 0;
+  }
+
+  s_forward_searches[instance].generation++;
+  s_forward_searches[instance].data_handle = 0;
+  s_forward_searches[instance].missing = false;
+  pbl_bt_gattc_service_stop(&s_forward_services[instance]);
+  s_forward_services[instance].instance = position;
+  prv_forward_discover(instance);
+}
+
 static void prv_forward_event_main_cb(void *data) {
   ForwardEvent *event = data;
 
-  if (event->generation != s_forward_generation) {
+  if (event->generation != s_forward_generation ||
+      (event->type != ForwardEventSeen &&
+       event->search_generation != s_forward_searches[event->instance].generation)) {
     pbl_free(event);
     return;
   }
@@ -1315,12 +1511,15 @@ static void prv_forward_event_main_cb(void *data) {
     case ForwardEventDiscovered:
       // Found again elsewhere, or gone: what there was is of no use.
       prv_forward_invalidate(event->instance);
+      s_forward_searches[event->instance].data_handle = event->data_handle;
+      s_forward_searches[event->instance].missing = (event->status != 0);
       if (event->status == 0) {
         pbl_pp_gatt_handle_service_discovered(event->instance);
         // An app of the phone may host one more.
         if (event->instance + 1 < FORWARD_SERVICES_MAX) {
           prv_forward_discover(event->instance + 1);
         }
+        prv_forward_look_for_next();
       } else if (event->status == -ENOENT || event->status == -ENOTCONN) {
         PBL_LOG_DBG("PPoGATT service %u not there (%d)", event->instance, event->status);
       } else {
@@ -1336,6 +1535,9 @@ static void prv_forward_event_main_cb(void *data) {
     case ForwardEventNotified:
       pbl_pp_gatt_handle_read_or_notification(event->instance, event->characteristic, event->data,
                                               event->length, event->status);
+      break;
+    case ForwardEventSeen:
+      prv_forward_handle_seen(event->instance, event->data_handle, event->status);
       break;
   }
 
@@ -1354,8 +1556,10 @@ static void prv_put_forward_event(struct pbl_bt_gattc_service *svc, ForwardEvent
   *event = (ForwardEvent){
     .type = type,
     .generation = s_forward_generation,
+    .search_generation = s_forward_searches[svc - s_forward_services].generation,
     .instance = svc - s_forward_services,
     .characteristic = characteristic,
+    .data_handle = svc->chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].val_handle,
     .status = status,
     .length = length,
   };
@@ -1392,6 +1596,20 @@ static const struct pbl_bt_gattc_service_cb s_forward_cb = {
   .read = prv_forward_read,
 };
 
+static void prv_forward_seen(uint16_t conn_handle, int status, const struct pbl_bt_gattc_chr *chrs,
+                             void *arg) {
+  ForwardEvent *event = arg;
+
+  // What the service clients require of the service.
+  if (status == 0 && (chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].cccd_handle == 0 ||
+                      chrs[PBL_PP_GATT_CHARACTERISTIC_META].val_handle == 0)) {
+    status = -ENOENT;
+  }
+  event->status = status;
+  event->data_handle = (status == 0) ? chrs[PBL_PP_GATT_CHARACTERISTIC_DATA].val_handle : 0;
+  pbl_pp_main_call(prv_forward_event_main_cb, event);
+}
+
 static void prv_forward_init(void) {
   for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
     struct pbl_bt_gattc_service *svc = &s_forward_services[i];
@@ -1416,6 +1634,7 @@ static void prv_forward_discover(uint8_t instance) {
   const int rc = pbl_bt_gattc_service_start(svc, s_forward_conn_handle, &s_forward_cb);
   if (rc != 0 && rc != -EALREADY) {
     PBL_LOG_ERR("Could not look for PPoGATT service %u (%d)", instance, rc);
+    s_forward_searches[instance].missing = true;
   }
 }
 
@@ -1424,6 +1643,10 @@ static void prv_forward_stop(void) {
   prv_forward_init();
   for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
     pbl_bt_gattc_service_stop(&s_forward_services[i]);
+    s_forward_services[i].instance = i;
+    s_forward_searches[i].data_handle = 0;
+    s_forward_searches[i].missing = false;
+    s_forward_skipped[i].data_handle = 0;
   }
 }
 
@@ -1443,12 +1666,18 @@ static void prv_forward_restart(void) {
 void pbl_pp_gatt_handle_services_changed(void) {
   PBL_ASSERTN(pbl_pp_main_is_current());
   // A service that is where it was keeps its session. One that is not there is still looked for,
-  // up to the first that never was: the one before it is found first.
+  // but not one that never was: the one before it is found first.
   for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
-    if (pbl_bt_gattc_service_rediscover(&s_forward_services[i]) == -ENOTCONN) {
-      break;
+    (void)pbl_bt_gattc_service_rediscover(&s_forward_services[i]);
+  }
+
+  // After those: what they find decides who makes room.
+  for (int i = 0; i < FORWARD_SERVICES_MAX; i++) {
+    if (s_forward_skipped[i].data_handle != 0) {
+      prv_forward_look_at(s_forward_skipped[i].position);
     }
   }
+  prv_forward_look_for_next();
 }
 
 static bool prv_forward_notify_rx(uint16_t conn_handle, uint16_t attr_handle, struct os_mbuf *om) {

@@ -48,6 +48,12 @@ bool pbl_pp_main_is_current(void) {
   return true;
 }
 
+int pbl_bt_gattc_discover(uint16_t conn_handle, const ble_uuid_t *svc_uuid, uint8_t instance,
+                          const ble_uuid_t *const *chr_uuids, uint8_t num_chrs,
+                          pbl_bt_gattc_discover_cb_t cb, void *arg) {
+  return -ENOMEM;
+}
+
 int pbl_bt_gattc_service_start(struct pbl_bt_gattc_service *svc, uint16_t conn_handle,
                                const struct pbl_bt_gattc_service_cb *cb) {
   return 0;
