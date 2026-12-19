@@ -124,6 +124,7 @@ static struct pbl_bt_gattc_service *s_started[NUM_PHONE_SERVICES];
 //! The first of the array of the transport.
 static struct pbl_bt_gattc_service *s_first_service;
 static const struct pbl_bt_gattc_service_cb *s_service_cb;
+static int s_num_starts;
 static int s_num_rediscoveries;
 
 static uint8_t prv_instance(pbl_bt_characteristic_t characteristic, uint8_t *chr_out) {
@@ -193,6 +194,7 @@ int pbl_bt_gattc_service_start(struct pbl_bt_gattc_service *svc, uint16_t conn_h
   }
   s_started[svc->instance] = svc;
   s_service_cb = cb;
+  s_num_starts++;
   return 0;
 }
 
@@ -413,6 +415,7 @@ void test_ppogatt__initialize(void) {
   fake_gatt_client_subscriptions_init();
   fake_comm_session_init();
   memset(s_started, 0, sizeof(s_started));
+  s_num_starts = 0;
   s_num_rediscoveries = 0;
   s_num_terminations = 0;
   s_num_looks = 0;
@@ -1627,6 +1630,9 @@ static void prv_discover_system_and_stalled_app(void) {
   pbl_pp_gatt_discover(0);
   prv_service_discovered(0, 0);
   prv_open_discovered_service(0, &s_meta_system);
+  // The system session got its version reply.
+  prv_send_acknowledged(pbl_pp_session_get_system(),
+                        s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA], 0);
   prv_service_discovered(1, 0);
   prv_open_discovered_service(1, &s_meta_app);
   prv_service_discovered(2, -ENOENT);
@@ -1682,6 +1688,135 @@ void test_ppogatt__stalled_app_client_whose_service_stays_restarts_on_reset_requ
   prv_assert_sent_reset_complete(app_data);
   prv_receive_reset_complete(app_data);
   prv_send_acknowledged(prv_assert_app_session(&s_meta_app.app_uuid), app_data, 0);
+}
+
+//! The pending retry of a stalled app client: nothing else waits that long.
+static struct pbl_delayed_work *prv_get_stall_retry(void) {
+  struct pbl_delayed_work *retry = nullptr;
+
+  for (size_t i = 0; i < PBL_ARRAY_SIZE(s_fake_work_pending); i++) {
+    struct pbl_delayed_work *dwork = s_fake_work_pending[i];
+    if (dwork != nullptr && fake_work_timeout_ms(dwork) >= PPOGATT_STALL_RETRY_DELAY_SECS * 1000U) {
+      cl_assert(retry == nullptr);
+      retry = dwork;
+    }
+  }
+  return retry;
+}
+
+//! Lets the delay of the retry of a stalled app client pass.
+static void prv_fire_stall_retry(uint32_t delay_secs) {
+  struct pbl_delayed_work *retry = prv_get_stall_retry();
+
+  cl_assert(retry != nullptr);
+  cl_assert_equal_i(fake_work_timeout_ms(retry), delay_secs * 1000U);
+  fake_work_fire(retry);
+}
+
+//! The app service of prv_discover_system_and_stalled_app is found again, and stalls again.
+static void prv_rediscover_app_until_stalled(void) {
+  const pbl_bt_characteristic_t data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  const pbl_bt_characteristic_t meta = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_META];
+
+  prv_service_discovered(1, 0);
+  fake_gatt_client_op_assert_read(meta);
+  prv_handle_read_or_notification(meta, (const uint8_t *)&s_meta_app, sizeof(s_meta_app), 0);
+  fake_gatt_client_subscriptions_assert_subscribe(data, BLESubscriptionNotifications);
+  prv_handle_subscribe(data, BLESubscriptionNotifications, 0);
+  prv_assert_sent_reset_request(data);
+  prv_advance_until_resets_run_out();
+  cl_assert_equal_p(pbl_pp_session_get_app_for(&s_meta_app.app_uuid), nullptr);
+}
+
+//! After prv_discover_system_and_stalled_app: the system session carries on where it was.
+static void prv_assert_link_and_system_session_kept(struct pbl_pp_session *system) {
+  cl_assert_equal_i(s_num_terminations, 0);
+  cl_assert_equal_i(ppogatt_get_disconnect_counter(), 0);
+  cl_assert(system != nullptr);
+  cl_assert_equal_p(pbl_pp_session_get_system(), system);
+  prv_send_acknowledged(system, s_characteristics[0][PBL_PP_GATT_CHARACTERISTIC_DATA], 1);
+}
+
+void test_ppogatt__stalled_app_client_starts_over_after_30_s(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  const pbl_bt_characteristic_t app_data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  prv_discover_system_and_stalled_app();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  const int close_count = fake_comm_session_close_call_count();
+  const int num_starts = s_num_starts;
+
+  // The phone app published its service again, maybe with other handles: it is looked for from
+  // scratch, as when it was first found.
+  prv_fire_stall_retry(PPOGATT_STALL_RETRY_DELAY_SECS);
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+  cl_assert_equal_i(s_num_starts, num_starts + 1);
+  s_data_handles[1] += 50;
+  prv_service_discovered(1, 0);
+  prv_open_discovered_service(1, &s_meta_app);
+  prv_send_acknowledged(prv_assert_app_session(&s_meta_app.app_uuid), app_data, 0);
+  cl_assert(prv_get_stall_retry() == nullptr);
+
+  prv_assert_link_and_system_session_kept(system);
+  cl_assert_equal_i(fake_comm_session_close_call_count(), close_count);
+}
+
+void test_ppogatt__stalled_app_client_retries_back_off_to_120_s(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  prv_discover_system_and_stalled_app();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  const uint32_t delays_secs[] = {30, 60, 120, 120, 120};
+
+  for (size_t i = 0; i < PBL_ARRAY_SIZE(delays_secs); i++) {
+    prv_fire_stall_retry(delays_secs[i]);
+    prv_rediscover_app_until_stalled();
+  }
+
+  cl_assert_equal_i(ppogatt_client_count(), 2);
+  prv_assert_link_and_system_session_kept(system);
+}
+
+void test_ppogatt__stall_retry_delay_starts_over_once_a_session_opens(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  const pbl_bt_characteristic_t app_data = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_DATA];
+  prv_discover_system_and_stalled_app();
+  prv_fire_stall_retry(30);
+  prv_rediscover_app_until_stalled();
+  prv_fire_stall_retry(60);
+
+  prv_service_discovered(1, 0);
+  prv_open_discovered_service(1, &s_meta_app);
+  struct pbl_pp_session *app = prv_assert_app_session(&s_meta_app.app_uuid);
+  cl_assert(prv_get_stall_retry() == nullptr);
+
+  prv_time_out_until_resets_run_out(app, app_data);
+  prv_fire_stall_retry(30);
+}
+
+void test_ppogatt__stalled_app_client_retries_again_when_starting_over_fails(void) {
+  SKIP_IF_SYSTEM_ONLY();
+  const pbl_bt_characteristic_t meta = s_characteristics[1][PBL_PP_GATT_CHARACTERISTIC_META];
+  prv_discover_system_and_stalled_app();
+  struct pbl_pp_session *system = pbl_pp_session_get_system();
+  const uint32_t num_sys_work_calls = fake_sys_work_count_callbacks();
+
+  // The phone app is not there yet to answer.
+  prv_fire_stall_retry(30);
+  prv_service_discovered(1, 0);
+  fake_gatt_client_op_assert_read(meta);
+  prv_handle_read_or_notification(meta, nullptr, 0, BLE_ATT_ERR_UNLIKELY);
+  for (int i = 1; i < PPOGATT_META_READ_RETRY_COUNT_MAX; i++) {
+    prv_fail_meta_read_retry(meta, nullptr, 0, BLE_ATT_ERR_UNLIKELY);
+    fake_gatt_client_op_assert_read(meta);
+  }
+  cl_assert_equal_i(ppogatt_client_count(), 1);
+  // Not by looking for all services again, which would cost the system session.
+  cl_assert_equal_i(fake_sys_work_count_callbacks(), num_sys_work_calls);
+
+  prv_fire_stall_retry(60);
+  prv_service_discovered(1, 0);
+  prv_open_discovered_service(1, &s_meta_app);
+  prv_assert_app_session(&s_meta_app.app_uuid);
+  prv_assert_link_and_system_session_kept(system);
 }
 
 //! The service of one of the watch apps of the tests below.
