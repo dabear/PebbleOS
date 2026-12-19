@@ -56,6 +56,12 @@ void test_meta__endpoint(void) {
   fake_transport_assert_nothing_sent(s_transport);
 }
 
+void test_meta__endpoint_accepts_app_sessions(void) {
+  // Else the meta error of a phone app would be answered with a Disallowed one, and so on.
+  cl_assert(pbl_pp_endpoint_0x0000.app_access);
+  cl_assert_equal_i(pbl_pp_endpoint_0x0000.task, PBL_PP_HANDLER_BG);
+}
+
 void test_meta__send_corrupted_message(void) {
   pbl_pp__meta_send_error(s_session, PBL_PP__META_CORRUPTED, 0x1234);
 

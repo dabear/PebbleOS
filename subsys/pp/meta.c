@@ -49,4 +49,5 @@ static void prv_meta_handler(struct pbl_pp_session *session, const uint8_t *data
   PBL_LOG_DBG("Meta message received");
 }
 
-PBL_PP_ENDPOINT_DEFINE(PBL_PP_ENDPOINT_META, prv_meta_handler);
+// App sessions too, so the error a phone app answers with is never answered with another one.
+PBL_PP__ENDPOINT_DEFINE(PBL_PP_ENDPOINT_META, prv_meta_handler, NULL, PBL_PP_HANDLER_BG, true);
