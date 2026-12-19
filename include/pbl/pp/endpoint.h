@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -31,6 +32,10 @@
  * the kernel heap. PBL_PP_ENDPOINT_DEFINE_MAIN() runs it on the main thread instead, for handlers
  * whose events must stay ordered with the session events. Endpoints that need their own buffering
  * provide a @ref pbl_pp_receiver_api with PBL_PP_ENDPOINT_DEFINE_RECEIVER().
+ *
+ * Endpoints only accept messages from system and hybrid sessions. The _APP variants also accept
+ * them from app sessions, i.e. from third party phone apps: an endpoint opts in only if it is
+ * safe for any phone app to use.
  * @{
  */
 
@@ -123,6 +128,8 @@ struct pbl_pp_endpoint {
   uint16_t id;
   /** Task the default receiver runs @ref handler on. */
   enum pbl_pp_handler_task task;
+  /** Whether app sessions may send to it. */
+  bool app_access;
 };
 
 /** @cond INTERNAL_HIDDEN */
@@ -132,7 +139,7 @@ struct pbl_pp_endpoint {
 #define PBL_PP__STR_(_a)           #_a
 #define PBL_PP__ENDPOINT_NAME(_id) PBL_PP__CAT(pbl_pp_endpoint_, _id)
 
-#define PBL_PP__ENDPOINT_DEFINE(_id, _handler, _receiver, _task)                             \
+#define PBL_PP__ENDPOINT_DEFINE(_id, _handler, _receiver, _task, _app_access)                \
   extern const struct pbl_pp_endpoint PBL_PP__ENDPOINT_NAME(_id);                            \
   const struct pbl_pp_endpoint PBL_PP__ENDPOINT_NAME(_id)                                    \
       PBL_ITERABLE_SECTION(const struct pbl_pp_endpoint, pp_endpoints, PBL_PP__STR(_id)) = { \
@@ -140,6 +147,7 @@ struct pbl_pp_endpoint {
         .receiver = (_receiver),                                                             \
         .id = (_id),                                                                         \
         .task = (_task),                                                                     \
+        .app_access = (_app_access),                                                         \
   }
 /** @endcond */
 
@@ -150,7 +158,7 @@ struct pbl_pp_endpoint {
  * @param _handler Handler, a @ref pbl_pp_endpoint_handler_t.
  */
 #define PBL_PP_ENDPOINT_DEFINE(_id, _handler) \
-  PBL_PP__ENDPOINT_DEFINE(_id, _handler, NULL, PBL_PP_HANDLER_BG)
+  PBL_PP__ENDPOINT_DEFINE(_id, _handler, NULL, PBL_PP_HANDLER_BG, false)
 
 /**
  * @brief Define an endpoint whose handler runs on the main thread, see pbl_pp_main_call().
@@ -159,7 +167,16 @@ struct pbl_pp_endpoint {
  * @param _handler Handler, a @ref pbl_pp_endpoint_handler_t.
  */
 #define PBL_PP_ENDPOINT_DEFINE_MAIN(_id, _handler) \
-  PBL_PP__ENDPOINT_DEFINE(_id, _handler, NULL, PBL_PP_HANDLER_MAIN)
+  PBL_PP__ENDPOINT_DEFINE(_id, _handler, NULL, PBL_PP_HANDLER_MAIN, false)
+
+/**
+ * @brief Like PBL_PP_ENDPOINT_DEFINE_MAIN(), also accepting messages from app sessions.
+ *
+ * @param _id Endpoint ID, one of the PBL_PP_ENDPOINT_ macros.
+ * @param _handler Handler, a @ref pbl_pp_endpoint_handler_t.
+ */
+#define PBL_PP_ENDPOINT_DEFINE_APP_MAIN(_id, _handler) \
+  PBL_PP__ENDPOINT_DEFINE(_id, _handler, NULL, PBL_PP_HANDLER_MAIN, true)
 
 /**
  * @brief Define an endpoint with its own receiver.
@@ -168,6 +185,17 @@ struct pbl_pp_endpoint {
  * @param _receiver Receiver, a @ref pbl_pp_receiver_api.
  */
 #define PBL_PP_ENDPOINT_DEFINE_RECEIVER(_id, _receiver) \
-  PBL_PP__ENDPOINT_DEFINE(_id, NULL, &(_receiver), PBL_PP_HANDLER_BG)
+  PBL_PP__ENDPOINT_DEFINE(_id, NULL, &(_receiver), PBL_PP_HANDLER_BG, false)
+
+/**
+ * @brief Like PBL_PP_ENDPOINT_DEFINE_RECEIVER(), also accepting messages from app sessions.
+ *
+ * The receiver must check that an app session may reach what it delivers to.
+ *
+ * @param _id Endpoint ID, one of the PBL_PP_ENDPOINT_ macros.
+ * @param _receiver Receiver, a @ref pbl_pp_receiver_api.
+ */
+#define PBL_PP_ENDPOINT_DEFINE_APP_RECEIVER(_id, _receiver) \
+  PBL_PP__ENDPOINT_DEFINE(_id, NULL, &(_receiver), PBL_PP_HANDLER_BG, true)
 
 /** @} */
