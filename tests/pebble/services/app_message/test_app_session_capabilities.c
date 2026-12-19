@@ -19,9 +19,8 @@ static const enum pbl_pp_capability s_live_capabilities = (PBL_PP_CAP_INFINITE_L
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static PebbleProcessMd s_app_md;
-static bool s_app_running;
 const PebbleProcessMd *app_manager_get_current_app_md(void) {
-  return s_app_running ? &s_app_md : nullptr;
+  return &s_app_md;
 }
 
 //! What the session announced, none until it does.
@@ -33,8 +32,18 @@ uint32_t pbl_pp_session_get_capabilities(const struct pbl_pp_session *session) {
   return s_session_capabilities;
 }
 
+static bool s_session_open;
+static enum pbl_pp_destination s_session_destination;
+int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
+                                   enum pbl_pp_destination *destination) {
+  if (!session || !s_session_open) {
+    return -ENOTCONN;
+  }
+  *destination = s_session_destination;
+  return 0;
+}
+
 FAKE_VALUE_FUNC(struct pbl_pp_session *, app_session_get_current);
-FAKE_VALUE_FUNC(bool, pbl_pp_session_is_app, const struct pbl_pp_session *);
 FAKE_VALUE_FUNC(int, pbl_pp_session_get_app_uuid, const struct pbl_pp_session *, Uuid *);
 FAKE_VALUE_FUNC(int, pbl_settings_open, struct pbl_settings_file *, const char *, int);
 FAKE_VOID_FUNC(pbl_settings_close, struct pbl_settings_file *);
@@ -48,7 +57,6 @@ FAKE_VALUE_FUNC(int, pbl_settings_rewrite, struct pbl_settings_file *, pbl_setti
 
 #define FAKES(FAKE)                 \
   FAKE(app_session_get_current)     \
-  FAKE(pbl_pp_session_is_app)       \
   FAKE(pbl_pp_session_get_app_uuid) \
   FAKE(pbl_settings_open)           \
   FAKE(pbl_settings_close)          \
@@ -107,8 +115,9 @@ void test_app_session_capabilities__initialize(void) {
   pbl_settings_set_fake.custom_fake = prv_settings_file_set;
   pbl_pp_session_get_app_uuid_fake.return_val = -EINVAL;
   s_app_md = (PebbleProcessMd){};
-  s_app_running = true;
   s_session_capabilities = s_live_capabilities;
+  s_session_open = true;
+  s_session_destination = PBL_PP_DESTINATION_HYBRID;
   s_set_value = 0;
   s_set_key = (Uuid){};
 }
@@ -210,10 +219,56 @@ void test_app_session_capabilities__system_capabilities_ignore_app_sessions(void
   cl_assert_equal_i(capabilities.flags, 0);
 }
 
+void test_app_session_capabilities__system_capabilities_kept_when_the_session_closed(void) {
+  struct pbl_pp_capabilities capabilities;
+
+  pbl_settings_set_fake.custom_fake = nullptr;
+  prv_notify_capabilities(s_fake_app_session);
+
+  // Closed before the listener ran, whichever kind of session it was.
+  pbl_pp_session_get_app_uuid_fake.return_val = -ENOTCONN;
+  s_session_capabilities = 0;
+  prv_notify_capabilities(s_fake_app_session);
+  app_session_get_system_capabilities(&capabilities);
+
+  // Back to none for the other tests.
+  pbl_pp_session_get_app_uuid_fake.return_val = -EINVAL;
+  prv_notify_capabilities(nullptr);
+
+  cl_assert_equal_i(capabilities.flags, s_live_capabilities);
+}
+
+void test_app_session_capabilities__session_closed_meanwhile_keeps_cache(void) {
+  prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
+  app_session_get_current_fake.return_val = s_fake_app_session;
+  s_session_open = false;
+  s_session_capabilities = 0;
+
+  cl_assert(app_session_has_capability(PBL_PP_CAP_EXTENDED_NOTIFICATIONS));
+  cl_assert_equal_i(pbl_settings_set_fake.call_count, 0);
+}
+
+void test_app_session_capabilities__none_never_cached(void) {
+  prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
+  app_session_get_current_fake.return_val = s_fake_app_session;
+  s_session_capabilities = 0;
+
+  // The system and hybrid sessions tell what they have, though.
+  cl_assert(!app_session_has_capability(PBL_PP_CAP_EXTENDED_NOTIFICATIONS));
+  cl_assert_equal_i(pbl_settings_set_fake.call_count, 0);
+
+  // A version reply without capabilities.
+  s_app_md.uuid = s_bound_uuid;
+  s_session_destination = PBL_PP_DESTINATION_APP;
+  pbl_pp_session_get_app_uuid_fake.custom_fake = prv_get_bound_uuid;
+  prv_notify_capabilities(s_fake_app_session);
+  cl_assert_equal_i(pbl_settings_set_fake.call_count, 0);
+}
+
 void test_app_session_capabilities__app_session_unknown_capabilities_keep_cache(void) {
   prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
   app_session_get_current_fake.return_val = s_fake_app_session;
-  pbl_pp_session_is_app_fake.return_val = true;
+  s_session_destination = PBL_PP_DESTINATION_APP;
   s_session_capabilities = 0;
 
   cl_assert(app_session_has_capability(PBL_PP_CAP_EXTENDED_NOTIFICATIONS));
@@ -225,7 +280,7 @@ void test_app_session_capabilities__app_session_known_capabilities_used_by_its_a
   prv_set_cache(PBL_PP_CAP_EXTENDED_NOTIFICATIONS);
   s_app_md.uuid = s_bound_uuid;
   app_session_get_current_fake.return_val = s_fake_app_session;
-  pbl_pp_session_is_app_fake.return_val = true;
+  s_session_destination = PBL_PP_DESTINATION_APP;
   pbl_settings_set_fake.custom_fake = prv_settings_file_set_key;
 
   // Announced before the app started, when they could not be cached.
@@ -238,11 +293,13 @@ void test_app_session_capabilities__app_session_known_capabilities_used_by_its_a
 
 void test_app_session_capabilities__app_session_capabilities_not_cached_for_other_apps(void) {
   pbl_pp_session_get_app_uuid_fake.custom_fake = prv_get_bound_uuid;
+  s_app_md.uuid = s_bound_uuid;
 
-  // Another app runs.
+  // The app it claims is a PebbleKit JS app, served by the system session.
+  app_session_get_current_fake.return_val = (struct pbl_pp_session *)&s_bound_uuid;
   prv_notify_capabilities(s_fake_app_session);
-  // No app runs.
-  s_app_running = false;
+  // No session serves the running app, if any.
+  app_session_get_current_fake.return_val = nullptr;
   prv_notify_capabilities(s_fake_app_session);
 
   cl_assert_equal_i(pbl_settings_set_fake.call_count, 0);
@@ -252,6 +309,7 @@ void test_app_session_capabilities__app_session_capabilities_not_cached_for_othe
 void test_app_session_capabilities__app_session_known_capabilities_cached_for_its_app(void) {
   pbl_settings_set_fake.custom_fake = prv_settings_file_set_key;
   pbl_pp_session_get_app_uuid_fake.custom_fake = prv_get_bound_uuid;
+  app_session_get_current_fake.return_val = s_fake_app_session;
   s_app_md.uuid = s_bound_uuid;
 
   prv_notify_capabilities(s_fake_app_session);

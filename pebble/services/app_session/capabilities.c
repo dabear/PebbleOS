@@ -2,6 +2,8 @@
 /* SPDX-FileCopyrightText: 2026 Core Devices LLC */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <errno.h>
+
 #include <pbl/kernel/mutex.h>
 #include <pbl/settings/settings.h>
 #include <pbl/util/units.h>
@@ -52,13 +54,16 @@ bool app_session_has_capability(enum pbl_pp_capability capability) {
   }
 
   uint64_t new_capabilities = cached_capabilities;
+  enum pbl_pp_destination destination;
   const uint64_t live_capabilities = pbl_pp_session_get_capabilities(app_session);
-  // Connected, grab fresh capabilities data. Those of an app session, bound to the running app,
-  // are unknown until it announces some, see prv_session_cb().
-  if (app_session && (!pbl_pp_session_is_app(app_session) || live_capabilities != 0U)) {
+  // Connected, grab fresh capabilities data: a session that is still open after reading them did
+  // not close before. Those of an app session are unknown until it announces some.
+  if (app_session && pbl_pp_session_get_destination(app_session, &destination) == 0 &&
+      (destination != PBL_PP_DESTINATION_APP || live_capabilities != 0U)) {
     new_capabilities = live_capabilities;
 
-    if (file_open && (new_capabilities != cached_capabilities)) {
+    // None is never cached, see prv_session_cb().
+    if (file_open && new_capabilities != 0U && new_capabilities != cached_capabilities) {
       pbl_settings_set(&settings_file, &app_uuid, sizeof(app_uuid), &new_capabilities,
                        sizeof(new_capabilities));
     }
@@ -151,14 +156,15 @@ static void prv_session_cb(struct pbl_pp_session *session, enum pbl_pp_session_e
 
   const uint64_t flags = pbl_pp_session_get_capabilities(session);
   Uuid app_uuid;
+  const int ret = pbl_pp_session_get_app_uuid(session, &app_uuid);
 
-  // Any phone app may claim any UUID: an app session only speaks for its watch app while it runs.
-  if (pbl_pp_session_get_app_uuid(session, &app_uuid) == 0) {
-    const PebbleProcessMd *md = app_manager_get_current_app_md();
-
-    if (md != nullptr && uuid_equal(&md->uuid, &app_uuid)) {
-      prv_set_app_capabilities(&app_uuid, flags);
-    }
+  // Any phone app may claim any UUID: an app session only speaks for its watch app while it serves
+  // it. Announcing none tells nothing.
+  if (ret == 0 && flags != 0U && session == app_session_get_current()) {
+    prv_set_app_capabilities(&app_uuid, flags);
+  }
+  // Only a session that is open and not an app's speaks for the system.
+  if (ret != -EINVAL) {
     return;
   }
 

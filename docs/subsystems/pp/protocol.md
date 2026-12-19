@@ -151,6 +151,7 @@ in `PEBBLE_REMOTE_APP_INFO_EVENT`.
 | 23 | `PBL_PP_CAP_SETTINGS_SYNC` | Syncing settings through BlobDB |
 | 26 | `PBL_PP_CAP_NOTIFICATION_WINDOW_STATE` | Tracking which notification the watch shows |
 
-The Bluetooth service caches the system session's capabilities, so that code
-can check them while the phone is away. The `app_session` service caches the
-capabilities of each app's phone counterpart in the same way.
+The `app_session` service caches the system session's capabilities, so that code
+can check them while the phone is away, and for each watch app those of the
+session that last served it. An answer without capabilities leaves the cache of
+the app as it was.

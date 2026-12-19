@@ -145,9 +145,10 @@ PBL_PP_SESSION_LISTENER_DEFINE(my_service, prv_session_cb, NULL);
 
 Data logging, analytics and the cache of capabilities are listeners. Data
 logging and analytics ignore app sessions, which `pbl_pp_session_is_app()`
-tells; the capabilities of an app session are cached for the watch app it is
-bound to only. Listeners run in the context of the transport,
-which may hold its own lock, so they must not block. Apps learn about
+tells; the capabilities an app session announces are cached only for the watch
+app it is bound to, and only while it serves that app. Listeners run in the
+context of the transport, which may hold its own lock, so they must not block.
+Apps learn about
 sessions through `PEBBLE_COMM_SESSION_EVENT`, which a listener of the firmware
 (`pebble/kernel/pp.c`) puts for every system or hybrid session that opens or
 closes. App sessions put none: they stand for one phone app, not for the
