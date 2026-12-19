@@ -27,6 +27,10 @@
  * console. A hybrid session also carries the traffic of PebbleKit apps, which the mobile app
  * relays.
  *
+ * An app session talks to a third party phone app on behalf of one watch app, bound to its UUID.
+ * It is never the system session, never closes one, and only reaches endpoints that accept app
+ * sessions, see @ref pp_endpoint.
+ *
  * Sessions may close at any time: a session pointer is only a handle, validated by every call.
  * @{
  */
@@ -52,6 +56,8 @@ enum pbl_pp_destination : uint8_t {
   PBL_PP_DESTINATION_SYSTEM,
   /** Both the system and PebbleKit apps, e.g. the Pebble Android app. */
   PBL_PP_DESTINATION_HYBRID,
+  /** Only the watch app the session is bound to, see pbl_pp_session_get_app_for(). */
+  PBL_PP_DESTINATION_APP,
 };
 
 /** @brief Session listener. Defined with PBL_PP_SESSION_LISTENER_DEFINE(). */
@@ -83,7 +89,8 @@ struct pbl_pp_session_listener {
 /**
  * @brief Get the system session.
  *
- * When several system sessions are open, the one on the preferred transport is returned.
+ * When several system sessions are open, the one on the preferred transport is returned. App
+ * sessions are never returned.
  *
  * @return The system session, or NULL if none is open.
  */
@@ -95,6 +102,14 @@ struct pbl_pp_session *pbl_pp_session_get_system(void);
  * @return The hybrid session of the transport with the highest priority, or NULL if none is open.
  */
 struct pbl_pp_session *pbl_pp_session_get_app(void);
+
+/**
+ * @brief Get the app session bound to a watch app.
+ *
+ * @param app_uuid UUID of the watch app.
+ * @return The app session bound to @p app_uuid, or NULL if none is open.
+ */
+struct pbl_pp_session *pbl_pp_session_get_app_for(const Uuid *app_uuid);
 
 struct pbl_pp_transport;
 
@@ -115,6 +130,23 @@ const struct pbl_pp_transport *pbl_pp_session_get_transport(const struct pbl_pp_
  */
 int pbl_pp_session_get_destination(const struct pbl_pp_session *session,
                                    enum pbl_pp_destination *destination);
+
+/**
+ * @brief Check whether a session is an app session.
+ *
+ * @param session Session.
+ * @return true if @p session is an open app session.
+ */
+bool pbl_pp_session_is_app(const struct pbl_pp_session *session);
+
+/**
+ * @brief Get the UUID of the watch app an app session is bound to.
+ *
+ * @param session Session.
+ * @param[out] app_uuid UUID of the watch app.
+ * @return 0 on success, -ENOTCONN if @p session is not open, -EINVAL if it is not an app session.
+ */
+int pbl_pp_session_get_app_uuid(const struct pbl_pp_session *session, Uuid *app_uuid);
 
 /**
  * @brief Get the operating system the phone app of a session runs on.

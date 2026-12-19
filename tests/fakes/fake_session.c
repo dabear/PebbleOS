@@ -24,6 +24,7 @@ struct pbl_pp_session {
   const struct pbl_pp_transport *transport;
   bool is_send_next_call_pending;
   enum pbl_pp_destination destination;
+  Uuid app_uuid;
   uint32_t capabilities;
   uint8_t *temp_write_buffer;
   uint16_t endpoint_id;
@@ -74,6 +75,10 @@ struct pbl_pp_session *pbl_pp_session_get_app(void) {
   return prv_get_hybrid();
 }
 
+bool pbl_pp_session_is_app(const struct pbl_pp_session *session) {
+  return prv_is_open(session) && session->destination == PBL_PP_DESTINATION_APP;
+}
+
 void pbl_pp_session_reset(struct pbl_pp_session *session) {
   cl_assert_(false, "Not implemented: pbl_pp_session_reset");
 }
@@ -109,8 +114,8 @@ int pbl_pp_send(struct pbl_pp_session *session, uint16_t endpoint_id, const uint
   return 0;
 }
 
-struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transport,
-                                           enum pbl_pp_destination destination) {
+static struct pbl_pp_session *prv_open(const struct pbl_pp_transport *transport,
+                                       enum pbl_pp_destination destination, const Uuid *app_uuid) {
   ++s_session_open_call_count;
 
   struct pbl_pp_session *session = pbl_malloc(sizeof(struct pbl_pp_session));
@@ -118,6 +123,7 @@ struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transp
   *session = (const struct pbl_pp_session){
     .transport = transport,
     .destination = destination,
+    .app_uuid = (app_uuid != nullptr) ? *app_uuid : UUID_INVALID,
     .max_out_payload_length = PBL_PP_MAX_OUTBOUND_PAYLOAD,
   };
 
@@ -129,6 +135,16 @@ struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transp
   s_session_head =
       (struct pbl_pp_session *)list_prepend((ListNode *)s_session_head, &session->node);
   return session;
+}
+
+struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transport,
+                                           enum pbl_pp_destination destination) {
+  return prv_open(transport, destination, nullptr);
+}
+
+struct pbl_pp_session *pbl_pp_session_open_app(const struct pbl_pp_transport *transport,
+                                               const Uuid *app_uuid) {
+  return prv_open(transport, PBL_PP_DESTINATION_APP, app_uuid);
 }
 
 size_t pbl_pp_session_send_queue_length(const struct pbl_pp_session *session) {

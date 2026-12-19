@@ -31,6 +31,8 @@ struct pbl_pp_session {
   struct pbl_pp_send_job *send_queue;
   struct pbl_pp__receive_state rx;
   uint32_t capabilities;
+  // Set for app sessions only.
+  Uuid app_uuid;
   enum pbl_pp_destination destination;
   enum pbl_pp_remote_os remote_os;
   bool send_next_pending;

@@ -40,7 +40,8 @@ struct pbl_pp_transport {
 
   /**
    * Whether its system sessions coexist with others. Opening a system session closes the
-   * existing one unless either of them is on a shared transport.
+   * existing one unless either of them is on a shared transport. App sessions never close or are
+   * closed by others.
    */
   bool shared;
 
@@ -91,6 +92,18 @@ struct pbl_pp_transport {
  */
 struct pbl_pp_session *pbl_pp_session_open(const struct pbl_pp_transport *transport,
                                            enum pbl_pp_destination destination);
+
+/**
+ * @brief Open an app session, bound to one watch app.
+ *
+ * Closes no other session.
+ *
+ * @param transport Transport carrying the session.
+ * @param app_uuid UUID of the watch app, neither invalid nor the system UUID.
+ * @return The session, or NULL if out of memory or @p app_uuid is not an app's.
+ */
+struct pbl_pp_session *pbl_pp_session_open_app(const struct pbl_pp_transport *transport,
+                                               const Uuid *app_uuid);
 
 /**
  * @brief Close a session and release its resources, dropping any queued data.
